@@ -22,12 +22,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
+
+      - name: Liberar espaço em disco
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
 
       - name: Instalar osmium
         run: sudo apt-get update && sudo apt-get install -y osmium-tool
@@ -43,7 +48,8 @@ jobs:
 
       - name: Gerar os quadrados
         env:
-          JAVA_OPTS: -Xmx8g
+          JAVA_OPTS: -Xmx6g
+          APAGAR_ENTRADA: "1"
         run: mapas/gerar.sh sudeste.osm.pbf saida
 
       - name: Publicar na release "sudeste"

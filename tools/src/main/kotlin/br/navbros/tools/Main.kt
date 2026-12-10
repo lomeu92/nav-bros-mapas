@@ -25,6 +25,7 @@ import kotlin.system.exitProcess
 fun main(args: Array<String>) {
     when (args.firstOrNull()) {
         "importar" -> if (args.size == 3) importOsm(File(args[1]), File(args[2])) else usage()
+        "quadrado" -> if (args.size == 6) importTile(args[1], File(args[2]), args[3].toDouble(), args[4].toDouble(), args[5].toDouble()) else usage()
         "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
         "medir" -> if (args.size >= 2) benchmark(File(args[1]), args.getOrNull(2)?.toInt() ?: 200) else usage()
         "sintetico" -> if (args.size == 3) synthetic(File(args[1]), args[2].toInt()) else usage()
@@ -37,6 +38,7 @@ private fun usage() {
         """
         Uso:
           importar <entrada.osm> <saida.navg>   Converte um arquivo OSM XML no mapa do app
+          quadrado <entrada.osm|-> <saida> <sul> <oeste> <passo>   Converte um quadrado (- = ler do stdin) e acrescenta ao indice.txt
           pasta <entrada> <saida> <passo>        Converte cada quadrado <sul>_<oeste>.osm da pasta e acrescenta ao indice.txt
           medir <mapa.navg> [rotas]             Mede o tempo das rotas e da camada de caminhos gravados
           sintetico <saida.navg> <lado>         Gera uma malha artificial lado × lado, só para testes de desempenho
@@ -63,22 +65,26 @@ fun importOsm(input: File, output: File) {
  * "sul,oeste,norte,leste;arquivo;bytes;vias". Quadrados sem estradas são pulados.
  */
 fun importFolder(input: File, output: File, step: Double) {
-    output.mkdirs()
-    val index = File(output, "indice.txt")
     val files = input.listFiles { f -> f.name.endsWith(".osm") }?.sortedBy { it.name } ?: emptyList()
     for (f in files) {
-        val name = f.name.removeSuffix(".osm")
-        val (south, west) = name.split("_").map { it.toDouble() }
-        val importer = OsmImporter()
-        FileInputStream(f).use { OsmXmlReader.read(it, importer) }
-        if (importer.ways == 0) { println("$name: vazio"); continue }
-        val g = importer.build()
-        val out = File(output, "$name.navg")
-        FileOutputStream(out).use { g.write(it) }
-        val area = br.navbros.core.MapArea(south, west, south + step, west + step)
-        index.appendText("${area.encode()};${out.name};${out.length()};${importer.ways}\n")
-        println("$name: ${importer.ways} vias, ${g.nodeCount} nós, ${out.length() / 1000} kB")
+        val (south, west) = f.name.removeSuffix(".osm").split("_").map { it.toDouble() }
+        importTile(f.path, output, south, west, step)
     }
+}
+
+/** Converte um quadrado (OSM XML de um arquivo, ou do stdin com "-") e registra no indice.txt. */
+fun importTile(input: String, output: File, south: Double, west: Double, step: Double) {
+    output.mkdirs()
+    val name = "${south}_$west"
+    val importer = OsmImporter()
+    (if (input == "-") System.`in` else FileInputStream(input)).use { OsmXmlReader.read(it.buffered(1 shl 16), importer) }
+    if (importer.ways == 0) { println("$name: vazio"); return }
+    val g = importer.build()
+    val out = File(output, "$name.navg")
+    FileOutputStream(out).use { g.write(it) }
+    val area = br.navbros.core.MapArea(south, west, south + step, west + step)
+    File(output, "indice.txt").appendText("${area.encode()};${out.name};${out.length()};${importer.ways}\n")
+    println("$name: ${importer.ways} vias, ${g.nodeCount} nós, ${out.length() / 1000} kB")
 }
 
 // ----------------------------------------------------------------- medições
