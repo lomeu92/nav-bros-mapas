@@ -60,6 +60,18 @@ jobs:
             --title "Mapa do Sudeste" \
             --notes "Quadrados do mapa offline do nav-bros. Dados © colaboradores do OpenStreetMap (ODbL)."
           # Quadrados primeiro e o índice por último: o app nunca vê índice apontando para arquivo inexistente.
-          find saida -name '*.navg' -print0 | xargs -0 -n 50 gh release upload sudeste --clobber
-          gh release upload sudeste saida/indice.txt --clobber
+          # Um arquivo por vez, com pausa: envios em paralelo esbarram no limite secundário do GitHub.
+          enviar() {
+            for t in 1 2 3 4 5 6 7 8; do
+              gh release upload sudeste "$1" --clobber && return 0
+              echo "falhou ($t), esperando $((t * 30)) s"; sleep $((t * 30))
+            done
+            return 1
+          }
+          n=0
+          for f in saida/*.navg; do
+            enviar "$f"; n=$((n + 1)); sleep 2
+            if [ $((n % 50)) -eq 0 ]; then echo "$n enviados"; fi
+          done
+          enviar saida/indice.txt
           echo "Publicados: $(wc -l < saida/indice.txt) quadrados, $(du -sh saida | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
