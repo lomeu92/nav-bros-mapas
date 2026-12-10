@@ -1,0 +1,194 @@
+package br.navbros.tools
+
+import br.navbros.core.BaseGraph
+import br.navbros.core.Format
+import br.navbros.core.GraphBuilder
+import br.navbros.core.LatLon
+import br.navbros.core.OsmImporter
+import br.navbros.core.OsmXmlReader
+import br.navbros.core.Profile
+import br.navbros.core.RoadClass
+import br.navbros.core.Router
+import br.navbros.core.RoutingException
+import br.navbros.core.RoutingNetwork
+import br.navbros.core.Surface
+import br.navbros.core.SurfacePreference
+import br.navbros.core.UserRoads
+import br.navbros.core.Vehicle
+import br.navbros.core.WayFlags
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import kotlin.random.Random
+import kotlin.system.exitProcess
+
+fun main(args: Array<String>) {
+    when (args.firstOrNull()) {
+        "importar" -> if (args.size == 3) importOsm(File(args[1]), File(args[2])) else usage()
+        "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
+        "medir" -> if (args.size >= 2) benchmark(File(args[1]), args.getOrNull(2)?.toInt() ?: 200) else usage()
+        "sintetico" -> if (args.size == 3) synthetic(File(args[1]), args[2].toInt()) else usage()
+        else -> usage()
+    }
+}
+
+private fun usage() {
+    println(
+        """
+        Uso:
+          importar <entrada.osm> <saida.navg>   Converte um arquivo OSM XML no mapa do app
+          pasta <entrada> <saida> <passo>        Converte cada quadrado <sul>_<oeste>.osm da pasta e acrescenta ao indice.txt
+          medir <mapa.navg> [rotas]             Mede o tempo das rotas e da camada de caminhos gravados
+          sintetico <saida.navg> <lado>         Gera uma malha artificial lado × lado, só para testes de desempenho
+        """.trimIndent(),
+    )
+    exitProcess(1)
+}
+
+// ------------------------------------------------------------------ importação
+
+fun importOsm(input: File, output: File) {
+    val t0 = System.currentTimeMillis()
+    val importer = OsmImporter()
+    FileInputStream(input).use { OsmXmlReader.read(it, importer) }
+    val graph = importer.build()
+    FileOutputStream(output).use { graph.write(it) }
+    println("Vias: ${importer.ways} (ignoradas: ${importer.skipped}) · nós: ${graph.nodeCount} · arestas: ${graph.edgeCount}")
+    println("Arquivo: ${output.name} · ${"%.1f".format(output.length() / 1e6)} MB · ${System.currentTimeMillis() - t0} ms")
+}
+
+/**
+ * Converte os quadrados de uma pasta (gerados pelo osmium extract, nomeados
+ * <sul>_<oeste>.osm) e acrescenta uma linha por quadrado ao indice.txt:
+ * "sul,oeste,norte,leste;arquivo;bytes;vias". Quadrados sem estradas são pulados.
+ */
+fun importFolder(input: File, output: File, step: Double) {
+    output.mkdirs()
+    val index = File(output, "indice.txt")
+    val files = input.listFiles { f -> f.name.endsWith(".osm") }?.sortedBy { it.name } ?: emptyList()
+    for (f in files) {
+        val name = f.name.removeSuffix(".osm")
+        val (south, west) = name.split("_").map { it.toDouble() }
+        val importer = OsmImporter()
+        FileInputStream(f).use { OsmXmlReader.read(it, importer) }
+        if (importer.ways == 0) { println("$name: vazio"); continue }
+        val g = importer.build()
+        val out = File(output, "$name.navg")
+        FileOutputStream(out).use { g.write(it) }
+        val area = br.navbros.core.MapArea(south, west, south + step, west + step)
+        index.appendText("${area.encode()};${out.name};${out.length()};${importer.ways}\n")
+        println("$name: ${importer.ways} vias, ${g.nodeCount} nós, ${out.length() / 1000} kB")
+    }
+}
+
+// ----------------------------------------------------------------- medições
+
+fun benchmark(file: File, count: Int) {
+    val t0 = System.nanoTime()
+    val graph = FileInputStream(file).use { BaseGraph.read(it) }
+    val tLoad = (System.nanoTime() - t0) / 1e6
+    val t1 = System.nanoTime()
+    val net = RoutingNetwork(graph)
+    val tIndex = (System.nanoTime() - t1) / 1e6
+    println("Mapa: ${graph.nodeCount} nós, ${graph.edgeCount} arestas · leitura %.0f ms · índice %.0f ms".format(tLoad, tIndex))
+
+    val router = Router(net)
+    val rnd = Random(42)
+    fun randomPoint() = rnd.nextInt(graph.nodeCount).let { LatLon(graph.nodeLat[it], graph.nodeLon[it]) }
+
+    for (vehicle in Vehicle.entries) {
+        for (pref in listOf(SurfacePreference.ACEITAR_TERRA, SurfacePreference.EVITAR_TERRA)) {
+            if (vehicle == Vehicle.A_PE && pref == SurfacePreference.EVITAR_TERRA) continue
+            val profile = Profile(vehicle, pref)
+            runCatching { router.route(listOf(randomPoint(), randomPoint()), profile) } // aquecimento
+            val times = ArrayList<Double>()
+            var ok = 0
+            var fail = 0
+            var dist = 0.0
+            repeat(count) {
+                val a = randomPoint()
+                val b = randomPoint()
+                val s = System.nanoTime()
+                try {
+                    dist += router.route(listOf(a, b), profile).distance
+                    ok++
+                } catch (e: RoutingException) {
+                    fail++
+                }
+                times.add((System.nanoTime() - s) / 1e6)
+            }
+            times.sort()
+            println(
+                "%-6s %-14s rotas %3d ok / %3d sem caminho · média %s · tempo mediano %.1f ms · p95 %.1f ms · máx %.1f ms".format(
+                    vehicle.label, pref.label, ok, fail, Format.distance(dist / maxOf(ok, 1)),
+                    times[times.size / 2], times[(times.size * 95) / 100], times.last(),
+                ),
+            )
+        }
+    }
+
+    // Camada de caminhos gravados: quanto custa adicionar caminhos.
+    for (n in listOf(1, 50, 200, 1000)) {
+        val roads = (0 until n).map {
+            val c = randomPoint()
+            val pts = (0..20).map { k -> LatLon(c.lat + k * 0.0003, c.lon + k * 0.0002) }
+            UserRoads.create(pts, Vehicle.CARRO)
+        }
+        net.setUserRoads(roads)
+        println("Camada sobreposta com %4d caminhos gravados: refeita em %.1f ms".format(n, net.lastOverlayBuildMs))
+    }
+    net.setUserRoads(emptyList())
+}
+
+// ------------------------------------------------------- mapa sintético (testes)
+
+/**
+ * Malha artificial de lado × lado cruzamentos, com quarteirões de ~300 m,
+ * estradas principais a cada 10 linhas e o resto misturando asfalto e terra.
+ * Serve apenas para medir desempenho em escala de estado; não é um mapa real.
+ */
+fun synthetic(output: File, side: Int) {
+    val rnd = Random(7)
+    val b = GraphBuilder()
+    val lat0 = -22.0
+    val lon0 = -47.0
+    val step = 0.0027
+    val ids = Array(side) { r -> IntArray(side) { c ->
+        b.addNode(lat0 + r * step + rnd.nextDouble(-0.0004, 0.0004), lon0 + c * step + rnd.nextDouble(-0.0004, 0.0004))
+    } }
+    fun cls(k: Int) = when {
+        k % 50 == 0 -> RoadClass.PRIMARY
+        k % 10 == 0 -> RoadClass.SECONDARY
+        else -> RoadClass.UNCLASSIFIED
+    }
+    fun name(k: Int, horizontal: Boolean) = when (cls(k)) {
+        RoadClass.PRIMARY -> "Rodovia Teste ${k / 50 + 1}"
+        RoadClass.SECONDARY -> "Estrada ${if (horizontal) "Leste" else "Norte"} ${k / 10}"
+        else -> null
+    }
+    fun add(a: Int, b2: Int, k: Int, horizontal: Boolean) {
+        var c = cls(k)
+        var surface = Surface.PAVED
+        var flags = 0
+        if (c == RoadClass.UNCLASSIFIED) {
+            val x = rnd.nextDouble()
+            when {
+                x < 0.05 -> c = RoadClass.PATH
+                x < 0.15 -> { c = RoadClass.TRACK; surface = Surface.UNPAVED; flags = WayFlags.ROUGH }
+                x < 0.60 -> surface = Surface.UNPAVED
+            }
+        }
+        b.addWay(intArrayOf(a, b2), c, surface, name(k, horizontal), 0, flags)
+    }
+    for (r in 0 until side) for (c in 0 until side - 1) {
+        if (rnd.nextDouble() < 0.08 && r % 10 != 0) continue
+        add(ids[r][c], ids[r][c + 1], r, true)
+    }
+    for (c in 0 until side) for (r in 0 until side - 1) {
+        if (rnd.nextDouble() < 0.08 && c % 10 != 0) continue
+        add(ids[r][c], ids[r + 1][c], c, false)
+    }
+    val g = b.build()
+    FileOutputStream(output).use { g.write(it) }
+    println("Mapa sintético: ${g.nodeCount} nós, ${g.edgeCount} arestas, cerca de ${(side * 0.3).toInt()} km de lado")
+}

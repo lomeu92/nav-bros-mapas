@@ -1,0 +1,59 @@
+# Gera o mapa offline do nav-bros a partir do OpenStreetMap e publica os
+# quadrados na release "sudeste", de onde o app baixa.
+name: Gerar mapa do Sudeste
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["core/**", "tools/**", "mapas/**", ".github/workflows/mapas.yml"]
+  schedule:
+    - cron: "23 5 1 * *" # todo dia 1º do mês, para pegar as correções do OSM
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mapas
+  cancel-in-progress: false
+
+jobs:
+  sudeste:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Instalar osmium
+        run: sudo apt-get update && sudo apt-get install -y osmium-tool
+
+      - name: Compilar o conversor
+        run: ./gradlew --no-daemon :tools:installDist
+
+      - name: Baixar o Sudeste (Geofabrik)
+        run: |
+          curl -fL --retry 5 --retry-delay 20 -o sudeste.osm.pbf \
+            https://download.geofabrik.de/south-america/brazil/sudeste-latest.osm.pbf
+          ls -lh sudeste.osm.pbf
+
+      - name: Gerar os quadrados
+        env:
+          JAVA_OPTS: -Xmx8g
+        run: mapas/gerar.sh sudeste.osm.pbf saida
+
+      - name: Publicar na release "sudeste"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view sudeste >/dev/null 2>&1 || gh release create sudeste \
+            --title "Mapa do Sudeste" \
+            --notes "Quadrados do mapa offline do nav-bros. Dados © colaboradores do OpenStreetMap (ODbL)."
+          # Quadrados primeiro e o índice por último: o app nunca vê índice apontando para arquivo inexistente.
+          find saida -name '*.navg' -print0 | xargs -0 -n 50 gh release upload sudeste --clobber
+          gh release upload sudeste saida/indice.txt --clobber
+          echo "Publicados: $(wc -l < saida/indice.txt) quadrados, $(du -sh saida | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
