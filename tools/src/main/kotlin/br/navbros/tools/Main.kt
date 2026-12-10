@@ -26,6 +26,7 @@ fun main(args: Array<String>) {
     when (args.firstOrNull()) {
         "importar" -> if (args.size == 3) importOsm(File(args[1]), File(args[2])) else usage()
         "fatiar" -> if (args.size == 3) splitTiles(File(args[1]), args[2].toDouble()) else usage()
+        "lugares" -> if (args.size == 3) splitPlaces(File(args[1]), args[2].toDouble()) else usage()
         "quadrado" -> if (args.size == 6) importTile(args[1], File(args[2]), args[3].toDouble(), args[4].toDouble(), args[5].toDouble()) else usage()
         "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
         "medir" -> if (args.size >= 2) benchmark(File(args[1]), args.getOrNull(2)?.toInt() ?: 200) else usage()
@@ -41,6 +42,8 @@ private fun usage() {
           importar <entrada.osm> <saida.navg>   Converte um arquivo OSM XML no mapa do app
           fatiar <saida> <passo>                 Lê do stdin estradas com coordenadas (osmium add-locations-to-ways),
                                                  separa em quadrados e converte cada um (pouca memória)
+          lugares <saida> <passo>                Lê do stdin pontos e áreas com coordenadas e grava os lugares
+                                                 (cidades, bairros, comércio) de cada quadrado em l_<quadrado>.txt.gz
           quadrado <entrada.osm|-> <saida> <sul> <oeste> <passo>   Converte um quadrado (- = ler do stdin) e acrescenta ao indice.txt
           pasta <entrada> <saida> <passo>        Converte cada quadrado <sul>_<oeste>.osm da pasta e acrescenta ao indice.txt
           medir <mapa.navg> [rotas]             Mede o tempo das rotas e da camada de caminhos gravados
@@ -127,6 +130,30 @@ fun splitTiles(output: File, step: Double) {
 }
 
 private fun round6(v: Double) = Math.round(v * 1e6) / 1e6
+
+/** Separa os lugares por quadrado; grava l_<sul>_<oeste>.txt.gz e o índice lugares.txt. */
+fun splitPlaces(output: File, step: Double) {
+    output.mkdirs()
+    val tiles = HashMap<String, ArrayList<br.navbros.core.Place>>()
+    val count = IntArray(br.navbros.core.PlaceKind.entries.size)
+    br.navbros.core.OsmFeatureReader.read(System.`in`.buffered(1 shl 16)) { lat, lon, tags ->
+        val p = br.navbros.core.Places.fromTags(lat, lon, tags) ?: return@read
+        val s = Math.floor(lat / step) * step
+        val w = Math.floor(lon / step) * step
+        tiles.getOrPut("${round6(s)}_${round6(w)}") { ArrayList() }.add(p)
+        count[p.kind.ordinal]++
+    }
+    val index = StringBuilder()
+    for (key in tiles.keys.sorted()) {
+        val (south, west) = key.split("_").map { it.toDouble() }
+        val f = File(output, "l_$key.txt.gz")
+        FileOutputStream(f).use { br.navbros.core.Places.write(tiles[key]!!, it) }
+        index.append(String.format(java.util.Locale.ROOT, "%.5f,%.5f,%.5f,%.5f;%s;%d\n", south, west, south + step, west + step, f.name, f.length()))
+    }
+    File(output, "lugares.txt").writeText(index.toString())
+    println("== ${count.sum()} lugares em ${tiles.size} quadrados: " +
+        br.navbros.core.PlaceKind.entries.filter { count[it.ordinal] > 0 }.joinToString { "${it.label} ${count[it.ordinal]}" })
+}
 
 /** Converte um quadrado (OSM XML de um arquivo, ou do stdin com "-") e registra no indice.txt. */
 fun importTile(input: String, output: File, south: Double, west: Double, step: Double) {

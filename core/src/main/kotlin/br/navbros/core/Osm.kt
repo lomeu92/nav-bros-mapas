@@ -269,6 +269,57 @@ object OsmXmlReader {
     }
 }
 
+/**
+ * Lê de um OSM XML (com as coordenadas já anexadas às vias) os pontos e as
+ * áreas que têm etiquetas: cada um chega como (lat, lon, etiquetas); a área
+ * chega pelo centro dos seus pontos.
+ */
+object OsmFeatureReader {
+    fun read(input: InputStream, onFeature: (Double, Double, Map<String, String>) -> Unit) {
+        val x = XmlScanner(InputStreamReader(input, Charsets.UTF_8))
+        var inNode = false; var inWay = false
+        var lat = 0.0; var lon = 0.0
+        var sumLat = 0.0; var sumLon = 0.0; var count = 0
+        var firstRef = 0L; var lastRef = 0L; var lastLat = 0.0; var lastLon = 0.0
+        val tags = HashMap<String, String>()
+        while (true) {
+            when (x.next()) {
+                XmlScanner.END_DOCUMENT -> return
+                XmlScanner.START -> when (x.name) {
+                    "node" -> if (!inWay) {
+                        val la = x.attr("lat")?.toDoubleOrNull(); val lo = x.attr("lon")?.toDoubleOrNull()
+                        inNode = la != null && lo != null
+                        if (inNode) { lat = la!!; lon = lo!!; tags.clear() }
+                    }
+                    "way" -> { inWay = true; tags.clear(); sumLat = 0.0; sumLon = 0.0; count = 0 }
+                    "nd" -> if (inWay) {
+                        val la = x.attr("lat")?.toDoubleOrNull(); val lo = x.attr("lon")?.toDoubleOrNull()
+                        val ref = x.attr("ref")?.toLongOrNull() ?: 0L
+                        if (la != null && lo != null) {
+                            if (count == 0) firstRef = ref
+                            lastRef = ref; lastLat = la; lastLon = lo
+                            sumLat += la; sumLon += lo; count++
+                        }
+                    }
+                    "tag" -> if (inNode || inWay) {
+                        val k = x.attr("k"); val v = x.attr("v")
+                        if (k != null && v != null) tags[k] = v
+                    }
+                }
+                XmlScanner.END -> when (x.name) {
+                    "node" -> if (inNode) { inNode = false; if (tags.isNotEmpty()) onFeature(lat, lon, tags) }
+                    "way" -> if (inWay) {
+                        inWay = false
+                        // Área fechada: o último ponto repete o primeiro e não conta duas vezes.
+                        if (count > 2 && lastRef == firstRef && firstRef != 0L) { sumLat -= lastLat; sumLon -= lastLon; count-- }
+                        if (count > 0 && tags.isNotEmpty()) onFeature(sumLat / count, sumLon / count, tags)
+                    }
+                }
+            }
+        }
+    }
+}
+
 /** Analisador XML mínimo: elementos, atributos, texto e entidades básicas. */
 internal class XmlScanner(private val r: Reader) {
     companion object {

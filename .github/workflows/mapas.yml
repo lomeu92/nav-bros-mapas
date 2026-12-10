@@ -78,7 +78,7 @@ jobs:
             --jq '.[] | "\((.digest // "") | sub("^sha256:"; "")) \(.name)"' > publicados.txt || : > publicados.txt
           echo "$(wc -l < publicados.txt) arquivos já publicados"
           n=0; pulados=0
-          for f in saida/*.navg saida/r_*.jpg; do
+          for f in saida/*.navg saida/r_*.jpg saida/l_*.txt.gz; do
             if grep -qxF "$(sha256sum "$f" | cut -d' ' -f1) $(basename "$f")" publicados.txt; then
               pulados=$((pulados + 1)); continue
             fi
@@ -87,6 +87,7 @@ jobs:
           done
           echo "$n enviados, $pulados iguais aos publicados"
           enviar saida/relevo.txt
+          enviar saida/lugares.txt
           enviar saida/indice.txt
           echo "Publicados: $(wc -l < saida/indice.txt) quadrados, $(du -sh saida | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
 
