@@ -9,7 +9,7 @@
 # Dados: Copernicus DEM GLO-30 © DLR e.V. 2010-2014 e © Airbus Defence and
 # Space GmbH 2014-2018, fornecido no âmbito do COPERNICUS pela União Europeia e ESA.
 set -euo pipefail
-INDEX="$1"; OUT="$2"; N="${3:-1024}"
+INDEX="$1"; OUT="$2"; N="${3:-2048}"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 mkdir -p "$OUT" "$WORK/dem"
@@ -49,7 +49,7 @@ while IFS=';' read -r bbox file _rest; do
   te="$(python3 -c "p=($n-$s)/$N; print($w-2*p, $s-2*p, $e+2*p, $n+2*p)")"
   gdalwarp -q -overwrite -te $te -ts $((N + 4)) $((N + 4)) -r average "$WORK/todas.vrt" "$WORK/t.tif"
   gdaldem hillshade -q "$WORK/t.tif" "$WORK/hs.tif" -s 111120 -z 1.5 -compute_edges
-  gdal_translate -q -srcwin 2 2 "$N" "$N" -of JPEG -co QUALITY=80 "$WORK/hs.tif" "$OUT/r_$name.jpg"
+  gdal_translate -q -srcwin 2 2 "$N" "$N" -of JPEG -co QUALITY=75 "$WORK/hs.tif" "$OUT/r_$name.jpg"
   rm -f "$OUT/r_$name.jpg.aux.xml"
   echo "$bbox;r_$name.jpg;$(stat -c %s "$OUT/r_$name.jpg")" >> "$OUT/relevo.txt"
 done < "$INDEX"
