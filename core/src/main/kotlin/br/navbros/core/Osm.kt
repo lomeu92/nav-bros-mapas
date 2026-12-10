@@ -17,7 +17,13 @@ import kotlin.math.roundToLong
  * vizinhas sem duplicar estradas: os nós são identificados pela coordenada, que
  * é a mesma para o mesmo nó do OSM em qualquer download.
  */
-class OsmImporter {
+/** Quem recebe os nós e vias lidos por [OsmXmlReader]. */
+interface OsmSink {
+    fun looseNode(id: Long, lat: Double, lon: Double)
+    fun way(refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>)
+}
+
+class OsmImporter : OsmSink {
     private val builder = GraphBuilder()
     private val nodeByCoord = LongIntMap()
     private val edges = LongIntMap()
@@ -59,7 +65,7 @@ class OsmImporter {
     }
 
     /** Nó solto, do formato com `<node>` separado. */
-    fun looseNode(id: Long, lat: Double, lon: Double) {
+    override fun looseNode(id: Long, lat: Double, lon: Double) {
         looseIndex.put(id, looseLat.size)
         looseLat.add(lat); looseLon.add(lon)
     }
@@ -68,7 +74,7 @@ class OsmImporter {
      * Uma via do OSM. [lat]/[lon] trazem a geometria (formato `out geom`); se
      * vierem nulos, as coordenadas saem dos nós soltos lidos antes.
      */
-    fun way(refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>) {
+    override fun way(refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>) {
         val cls = OsmTags.roadClass(tags) ?: return
         val ids = IntList(refs.size)
         for (k in refs.indices) {
@@ -197,9 +203,9 @@ object OsmXmlReader {
     /** O que foi lido: se era mesmo um documento OSM, se chegou até o fim e quantas vias tinha. */
     class Summary(val isOsm: Boolean, val complete: Boolean, val ways: Int)
 
-    fun read(input: InputStream, importer: OsmImporter) = read(InputStreamReader(input, Charsets.UTF_8), importer)
+    fun read(input: InputStream, importer: OsmSink) = read(InputStreamReader(input, Charsets.UTF_8), importer)
 
-    fun read(reader: Reader, importer: OsmImporter): Summary {
+    fun read(reader: Reader, importer: OsmSink): Summary {
         var isOsm = false
         var complete = false
         var ways = 0

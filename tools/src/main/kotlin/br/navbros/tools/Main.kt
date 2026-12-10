@@ -25,6 +25,7 @@ import kotlin.system.exitProcess
 fun main(args: Array<String>) {
     when (args.firstOrNull()) {
         "importar" -> if (args.size == 3) importOsm(File(args[1]), File(args[2])) else usage()
+        "fatiar" -> if (args.size == 3) splitTiles(File(args[1]), args[2].toDouble()) else usage()
         "quadrado" -> if (args.size == 6) importTile(args[1], File(args[2]), args[3].toDouble(), args[4].toDouble(), args[5].toDouble()) else usage()
         "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
         "medir" -> if (args.size >= 2) benchmark(File(args[1]), args.getOrNull(2)?.toInt() ?: 200) else usage()
@@ -38,6 +39,8 @@ private fun usage() {
         """
         Uso:
           importar <entrada.osm> <saida.navg>   Converte um arquivo OSM XML no mapa do app
+          fatiar <saida> <passo>                 Lê do stdin estradas com coordenadas (osmium add-locations-to-ways),
+                                                 separa em quadrados e converte cada um (pouca memória)
           quadrado <entrada.osm|-> <saida> <sul> <oeste> <passo>   Converte um quadrado (- = ler do stdin) e acrescenta ao indice.txt
           pasta <entrada> <saida> <passo>        Converte cada quadrado <sul>_<oeste>.osm da pasta e acrescenta ao indice.txt
           medir <mapa.navg> [rotas]             Mede o tempo das rotas e da camada de caminhos gravados
@@ -71,6 +74,59 @@ fun importFolder(input: File, output: File, step: Double) {
         importTile(f.path, output, south, west, step)
     }
 }
+
+/**
+ * Recebe do stdin o XML de estradas com as coordenadas dentro das vias
+ * (`osmium add-locations-to-ways -n -f osm`), grava cada via inteira no
+ * arquivo de cada quadrado que ela toca e depois converte os quadrados um a
+ * um. A memória fica pequena mesmo para o Sudeste inteiro.
+ */
+fun splitTiles(output: File, step: Double) {
+    val tmp = File(output, "fatias").apply { mkdirs() }
+    val writers = HashMap<String, java.io.Writer>()
+    fun key(lat: Double, lon: Double): String {
+        val s = Math.floor(lat / step) * step
+        val w = Math.floor(lon / step) * step
+        return "${round6(s)}_${round6(w)}"
+    }
+    fun esc(v: String) = v.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    var ways = 0L
+    val sink = object : br.navbros.core.OsmSink {
+        override fun looseNode(id: Long, lat: Double, lon: Double) {}
+        override fun way(refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>) {
+            if (lat == null || lon == null || br.navbros.core.OsmTags.roadClass(tags) == null) return
+            val keys = HashSet<String>()
+            for (i in lat.indices) if (!lat[i].isNaN()) keys += key(lat[i], lon[i])
+            if (keys.isEmpty()) return
+            val sb = StringBuilder(" <way>\n")
+            for (i in refs.indices) {
+                if (lat[i].isNaN()) continue
+                sb.append("  <nd ref=\"").append(refs[i]).append("\" lat=\"").append(lat[i]).append("\" lon=\"").append(lon[i]).append("\"/>\n")
+            }
+            for ((k, v) in tags) sb.append("  <tag k=\"").append(esc(k)).append("\" v=\"").append(esc(v)).append("\"/>\n")
+            sb.append(" </way>\n")
+            val text = sb.toString()
+            for (k in keys) {
+                writers.getOrPut(k) {
+                    java.io.BufferedWriter(java.io.OutputStreamWriter(FileOutputStream(File(tmp, "$k.osm")), Charsets.UTF_8), 1 shl 15)
+                        .also { it.write("<osm>\n") }
+                }.write(text)
+            }
+            if (++ways % 500_000 == 0L) println("  $ways vias lidas, ${writers.size} quadrados")
+        }
+    }
+    OsmXmlReader.read(System.`in`.buffered(1 shl 16), sink)
+    for (w in writers.values) { w.write("</osm>\n"); w.close() }
+    println("== $ways vias em ${writers.size} quadrados; convertendo")
+    for (f in tmp.listFiles()!!.sortedBy { it.name }) {
+        val (south, west) = f.name.removeSuffix(".osm").split("_").map { it.toDouble() }
+        importTile(f.path, output, south, west, step)
+        f.delete()
+    }
+    tmp.delete()
+}
+
+private fun round6(v: Double) = Math.round(v * 1e6) / 1e6
 
 /** Converte um quadrado (OSM XML de um arquivo, ou do stdin com "-") e registra no indice.txt. */
 fun importTile(input: String, output: File, south: Double, west: Double, step: Double) {
