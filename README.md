@@ -13,3 +13,5 @@ baixa só os quadrados da área escolhida.
   (requer `osmium-tool` e JDK 17).
 
 Dados © colaboradores do OpenStreetMap, licença [ODbL](https://opendatacommons.org/licenses/odbl/).
+
+Relevo: Copernicus DEM GLO-30 © DLR e.V. 2010-2014 e © Airbus Defence and Space GmbH 2014-2018, fornecido no âmbito do COPERNICUS pela União Europeia e ESA.
