@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: mapas
+  group: mapas-sudeste
   cancel-in-progress: false
 
 jobs:
