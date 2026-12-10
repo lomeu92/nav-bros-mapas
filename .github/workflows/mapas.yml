@@ -75,3 +75,19 @@ jobs:
           done
           enviar saida/indice.txt
           echo "Publicados: $(wc -l < saida/indice.txt) quadrados, $(du -sh saida | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
+
+      # O GitHub desliga a execução mensal de repositórios sem nenhuma alteração
+      # por 60 dias; registrar cada atualização mantém o repositório ativo.
+      - name: Registrar a atualização
+        run: |
+          {
+            echo "# Última atualização do mapa"
+            echo
+            echo "- Data: $(date -u '+%Y-%m-%d %H:%M UTC')"
+            echo "- Quadrados: $(wc -l < saida/indice.txt)"
+            echo "- Tamanho: $(du -sh saida | cut -f1)"
+          } > ATUALIZACAO.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add ATUALIZACAO.md
+          git commit -m "Mapa atualizado em $(date -u +%Y-%m-%d)" && git push || echo "nada a registrar"
