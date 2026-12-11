@@ -125,15 +125,20 @@ fun splitAreas(output: File, step: Double) {
             tiles.getOrPut(key) { ArrayList() }.add(shape)
         }
     }
+    // Só os quadrados que têm estradas: o app baixa a área junto com o quadrado do mapa,
+    // e cada arquivo a mais conta no limite de 1000 arquivos por release do GitHub.
+    val roads = output.listFiles { f -> f.name.endsWith(".navg") }?.map { it.name.removeSuffix(".navg") }?.toSet().orEmpty()
+    val keys = tiles.keys.filter { roads.isEmpty() || it in roads }.sorted()
+    if (keys.size < tiles.size) println("== áreas: ${tiles.size - keys.size} quadrados sem estrada ficam de fora")
     val index = StringBuilder()
-    for (key in tiles.keys.sorted()) {
+    for (key in keys) {
         val (south, west) = key.split("_").map { it.toDouble() }
         val f = File(output, "a_$key.bin.gz")
         FileOutputStream(f).use { Areas.write(tiles[key]!!, it) }
         index.append(String.format(java.util.Locale.ROOT, "%.5f,%.5f,%.5f,%.5f;%s;%d\n", south, west, south + step, west + step, f.name, f.length()))
     }
     File(output, "areas.txt").writeText(index.toString())
-    println("== áreas em ${tiles.size} quadrados ($points pontos): " + AreaKind.entries.joinToString { "${it.name.lowercase()} ${count[it.ordinal]}" })
+    println("== áreas em ${keys.size} quadrados ($points pontos): " + AreaKind.entries.joinToString { "${it.name.lowercase()} ${count[it.ordinal]}" })
 }
 
 private fun round6(v: Double) = Math.round(v * 1e6) / 1e6

@@ -104,6 +104,13 @@ jobs:
           gh release view sudeste --json assets --jq '.assets[].name' | grep '^l_' | while read -r a; do
             gh release delete-asset sudeste "$a" -y && sleep 1
           done
+          # Lugares e áreas que não existem mais na geração nova saem da release:
+          # o GitHub aceita no máximo 1000 arquivos por release.
+          LID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/sudeste-lugares" --jq '.id')
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$LID/assets?per_page=100" --jq '.[].name' | grep -E '^(l|a)_' | while read -r a; do
+            [ -f "saida/$a" ] || { gh release delete-asset sudeste-lugares "$a" -y && sleep 1; }
+          done
+          echo "sudeste-lugares terá $(ls saida/l_*.txt.gz saida/a_*.bin.gz | wc -l) arquivos + 2 índices"
           publicados sudeste
           publicados sudeste-2
           publicados sudeste-lugares
