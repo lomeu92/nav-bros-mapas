@@ -36,7 +36,10 @@ class OsmImporter : OsmSink {
 
     /** Pontos na via (radar, lombada...) por coordenada, lidos antes das vias. */
     private val featureAt = HashMap<Long, IntArray>()
-    private class Loose(val lat: Double, val lon: Double, val kind: RoadFeature, val speed: Int, val dir: Int)
+    private class Loose(val lat: Double, val lon: Double, val kind: RoadFeature, val speed: Int, var dir: Int) {
+        /** Porteira só vale numa estrada rural (ver [ruralGate]); o resto já vale. */
+        var keep = kind != RoadFeature.PORTEIRA
+    }
     private val looseFeatures = ArrayList<Loose>()
 
     // Nós avulsos (formato com <node> separado), por id do OSM.
@@ -90,8 +93,40 @@ class OsmImporter : OsmSink {
         val kind = OsmTags.feature(tags) ?: return
         val speed = if (kind == RoadFeature.RADAR) OsmTags.maxspeed(tags) else 0
         val dir = if (kind == RoadFeature.RADAR) OsmTags.direction(tags) else -1
+        val loose = Loose(lat, lon, kind, speed, dir)
         featureAt[coordKey(lat, lon)] = intArrayOf(kind.code, speed, dir)
-        looseFeatures += Loose(lat, lon, kind, speed, dir)
+        looseFeatures += loose
+        if (dir <= OsmTags.DIR_FORWARD) { pendingDir++; byCoord[coordKey(lat, lon)] = loose }
+        if (kind == RoadFeature.PORTEIRA) gates[coordKey(lat, lon)] = loose
+    }
+
+    /** Portões ainda sem estrada rural que passe por eles, por coordenada. */
+    private val gates = HashMap<Long, Loose>()
+
+    /**
+     * Porteira de verdade fica em estrada de fazenda, vicinal, de terra ou rodovia;
+     * portão de condomínio, garagem ou estacionamento (rua, acesso, calçadão) não é anunciado.
+     */
+    private fun ruralGate(cls: RoadClass, surface: Surface) =
+        surface == Surface.UNPAVED || cls == RoadClass.TRACK || cls.ordinal <= RoadClass.UNCLASSIFIED.ordinal
+
+    /** Radares com sentido "forward"/"backward" ainda sem graus, por coordenada. */
+    private var pendingDir = 0
+    private val byCoord = HashMap<Long, Loose>()
+
+    /** Dá graus ao sentido dos radares sobre esta via: o rumo dela naquele ponto (ou o contrário). */
+    private fun resolveDirections(ids: IntList) {
+        for (i in 0 until ids.size) {
+            val k = coordKey(builder.nodeLat(ids[i]), builder.nodeLon(ids[i]))
+            val f = byCoord[k] ?: continue
+            if (f.dir > OsmTags.DIR_FORWARD) continue
+            val a = ids[(i - 1).coerceAtLeast(0)]; val b = ids[(i + 1).coerceAtMost(ids.size - 1)]
+            if (a == b) continue
+            var deg = Geo.bearing(builder.nodeLat(a), builder.nodeLon(a), builder.nodeLat(b), builder.nodeLon(b))
+            if (f.dir == OsmTags.DIR_BACKWARD) deg += 180.0
+            f.dir = (((deg % 360) + 360) % 360).toInt()
+            pendingDir--
+        }
     }
 
     /**
@@ -118,6 +153,10 @@ class OsmImporter : OsmSink {
         ways++
         val w = builder.addWayInfo(cls, OsmTags.surface(tags), tags["name"] ?: tags["ref"], OsmTags.flags(tags), OsmTags.extra(tags))
         val oneway = OsmTags.oneway(tags, cls)
+        if (pendingDir > 0) resolveDirections(ids)
+        if (gates.isNotEmpty() && ruralGate(cls, OsmTags.surface(tags))) {
+            for (i in 0 until ids.size) gates.remove(coordKey(builder.nodeLat(ids[i]), builder.nodeLon(ids[i])))?.keep = true
+        }
         for (i in 1 until ids.size) {
             // Trecho que encosta numa praça de pedágio ou num vau leva a marca (para evitar na rota).
             val f = pointFlags(ids[i - 1]) or pointFlags(ids[i])
@@ -159,6 +198,7 @@ class OsmImporter : OsmSink {
             for (y in y0..y1) for (x in x0..x1) g.getOrPut(key(y, x)) { IntList(4) }.add(p)
         }
         for (f in looseFeatures) {
+            if (!f.keep) continue
             var n = nodeByCoord.get(coordKey(f.lat, f.lon))
             if (n < 0) {
                 // Ponto ao lado da pista (radar no poste): vai para o ponto da via em frente a ele.
@@ -183,7 +223,8 @@ class OsmImporter : OsmSink {
                     }
                 }
             }
-            if (n >= 0) builder.addFeature(n, f.kind, f.speed, f.dir)
+            // Sentido que não foi resolvido (radar fora de uma via): vale para os dois.
+            if (n >= 0) builder.addFeature(n, f.kind, f.speed, if (f.dir < 0) -1 else f.dir)
         }
         looseFeatures.clear()
     }
@@ -347,9 +388,21 @@ object OsmTags {
         }
     }
 
-    /** Sentido do radar em graus (direction=90 ou N/NE...); -1 = qualquer. */
+    /** Radar que fiscaliza o sentido da via ([DIR_FORWARD]) ou o contrário ([DIR_BACKWARD]). */
+    const val DIR_FORWARD = -2
+    const val DIR_BACKWARD = -3
+
+    /**
+     * Sentido do radar em graus (direction=90 ou N/NE...); -1 = qualquer.
+     * "forward"/"backward" (comum nos radares sobre a via) viram [DIR_FORWARD]/[DIR_BACKWARD],
+     * resolvidos em graus quando a via é lida.
+     */
     fun direction(tags: Map<String, String>): Int {
-        val v = (tags["direction"] ?: tags["camera:direction"])?.trim() ?: return -1
+        val v = (tags["direction"] ?: tags["camera:direction"] ?: tags["traffic_signals:direction"])?.trim() ?: return -1
+        when (v.lowercase()) {
+            "forward" -> return DIR_FORWARD
+            "backward" -> return DIR_BACKWARD
+        }
         v.toDoubleOrNull()?.let { return (((it % 360) + 360) % 360).toInt() }
         val card = listOf("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
         val i = card.indexOf(v.uppercase())

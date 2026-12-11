@@ -52,12 +52,12 @@ object InstructionBuilder {
         val cum = route.cumulative
         val out = ArrayList<Instruction>()
         if (edges.isEmpty()) return out
-        val motor = route.profile.vehicle != Vehicle.A_PE
+        val vehicle = route.profile.vehicle
 
         out += Instruction(Maneuver.PARTIDA, "Siga ${onRoad(edges[0])}", 0.0, 0, critical = false)
         val stopAt = HashMap<Int, Int>()
         route.stopPointIndex.forEachIndexed { k, idx -> stopAt[idx] = k + 1 }
-        warnings(out, edges[0], null, 0, 0.0, motor)
+        warnings(out, edges[0], null, 0, 0.0, vehicle)
 
         for (i in 1 until pts.size - 1) {
             val inEdge = edges[i - 1]
@@ -96,7 +96,7 @@ object InstructionBuilder {
                 val side = if (angle > 0) "à direita" else "à esquerda"
                 out += Instruction(Maneuver.CURVA_FECHADA, "Curva fechada $side", cum[i], i, critical = true, isWarning = true)
             }
-            warnings(out, outEdge, inEdge, i, cum[i], motor)
+            warnings(out, outEdge, inEdge, i, cum[i], vehicle)
         }
 
         val last = pts.size - 1
@@ -108,8 +108,104 @@ object InstructionBuilder {
             )
         }
         out += Instruction(Maneuver.CHEGADA, "Chegada ao destino", cum[last], last, critical = true, stopNumber = route.stopPointIndex.size)
-        return merge(out)
+        return merge(collapse(route, out))
     }
+
+    private fun Maneuver.isTurn() = this == Maneuver.SIGA || this == Maneuver.RETORNO || this == Maneuver.CURVA_FECHADA ||
+        this == Maneuver.LEVE_DIREITA || this == Maneuver.LEVE_ESQUERDA || this == Maneuver.DIREITA ||
+        this == Maneuver.ESQUERDA || this == Maneuver.ACENTUADA_DIREITA || this == Maneuver.ACENTUADA_ESQUERDA
+
+    private fun Maneuver.isRight() = this == Maneuver.LEVE_DIREITA || this == Maneuver.DIREITA || this == Maneuver.ACENTUADA_DIREITA
+    private fun Maneuver.isLeft() = this == Maneuver.LEVE_ESQUERDA || this == Maneuver.ESQUERDA || this == Maneuver.ACENTUADA_ESQUERDA
+
+    /** Manobra pelo ângulo total (de um grupo de manobras juntas). */
+    private fun byAngle(angle: Double): Maneuver? {
+        val a = abs(angle)
+        return when {
+            a > 170 -> Maneuver.RETORNO
+            a >= 135 -> if (angle > 0) Maneuver.ACENTUADA_DIREITA else Maneuver.ACENTUADA_ESQUERDA
+            a >= 60 -> if (angle > 0) Maneuver.DIREITA else Maneuver.ESQUERDA
+            a >= 25 -> if (angle > 0) Maneuver.LEVE_DIREITA else Maneuver.LEVE_ESQUERDA
+            else -> null
+        }
+    }
+
+    /**
+     * Manobras a menos de [CLUSTER_M] uma da outra viram uma só: cruzar uma
+     * avenida de pista dupla, alças curtas sem nome, desvio em "S".
+     */
+    private fun collapse(route: Route, list: List<Instruction>): List<Instruction> {
+        val out = ArrayList<Instruction>()
+        var k = 0
+        while (k < list.size) {
+            val first = list[k]
+            if (!first.maneuver.isTurn() || first.maneuver == Maneuver.CURVA_FECHADA) { out += first; k++; continue }
+            // Junta as manobras seguintes enquanto estiverem perto (avisos de via no meio ficam).
+            val group = arrayListOf(first)
+            val kept = ArrayList<Instruction>()
+            var j = k + 1
+            while (j < list.size) {
+                val n = list[j]
+                if (n.distance - group.last().distance >= CLUSTER_M) break
+                if (n.maneuver.isTurn()) group += n
+                else if (n.isWarning) kept += n
+                else break
+                j++
+            }
+            val turns = group.filter { it.maneuver != Maneuver.CURVA_FECHADA }
+            if (turns.size < 2) { out += first; k++; continue }
+            val last = turns.last()
+            val before = route.edges[(first.pointIndex - 1).coerceAtLeast(0)]
+            val after = route.edges[last.pointIndex.coerceAtMost(route.edges.size - 1)]
+            val angle = Geo.turnAngle(bearingIn(route, first.pointIndex), bearingOut(route, last.pointIndex))
+            val sameRoad = identity(before) == identity(after)
+            val m = byAngle(angle)
+            // O ângulo somado só vale se apontar para o mesmo lado da primeira manobra:
+            // duas à direita em seguida dão quase meia-volta, e o total viraria "à esquerda".
+            val t0 = turns[0].maneuver
+            val wrongSide = !sameRoad && (m == null || m == Maneuver.RETORNO ||
+                (t0.isRight() && !m.isRight()) || (t0.isLeft() && !m.isLeft()))
+            if (wrongSide && turns.size > 2) { out += first; k++; continue }
+            val merged: Instruction? = when {
+                // Atravessou e voltou à mesma via: só fala se de fato virar.
+                sameRoad -> m?.let { Instruction(it, if (it == Maneuver.RETORNO) "Faça o retorno" else "${verb(it)} para continuar ${onRoad(after)}", first.distance, first.pointIndex, critical = it.isSharp(), lanes = first.lanes) }
+                // Desvio em "S", ou duas curvas seguidas para o mesmo lado: fala as duas.
+                wrongSide || (turns.size == 2 && ((turns[0].maneuver.isRight() && turns[1].maneuver.isLeft()) || (turns[0].maneuver.isLeft() && turns[1].maneuver.isRight()))) ->
+                    Instruction(
+                        turns[0].maneuver, "${verb(turns[0].maneuver)} e logo ${then(turns[1].maneuver)} ${onRoad(after)}",
+                        first.distance, first.pointIndex, critical = true, lanes = first.lanes,
+                    )
+                else -> {
+                    val mm = m ?: Maneuver.SIGA
+                    val sign = signText(route.edges[first.pointIndex]) ?: signText(after)
+                    val text = when {
+                        sign != null && mm != Maneuver.RETORNO -> "${if (mm == Maneuver.SIGA) "Siga" else verb(mm)} $sign"
+                        mm == Maneuver.SIGA -> "Continue ${onRoad(after)}"
+                        mm == Maneuver.RETORNO -> "Faça o retorno"
+                        else -> "${verb(mm)} ${onRoad(after)}"
+                    }
+                    Instruction(mm, text, first.distance, first.pointIndex, critical = mm.isSharp(), lanes = first.lanes)
+                }
+            }
+            merged?.let { out += it }
+            out += kept
+            k = j
+        }
+        return out
+    }
+
+    /** Segunda parte de "Vire à direita e logo à esquerda". */
+    private fun then(m: Maneuver) = when (m) {
+        Maneuver.DIREITA -> "à direita"
+        Maneuver.ESQUERDA -> "à esquerda"
+        Maneuver.LEVE_DIREITA -> "mantenha-se à direita"
+        Maneuver.LEVE_ESQUERDA -> "mantenha-se à esquerda"
+        Maneuver.ACENTUADA_DIREITA -> "acentuadamente à direita"
+        Maneuver.ACENTUADA_ESQUERDA -> "acentuadamente à esquerda"
+        else -> "siga"
+    }
+
+    private const val CLUSTER_M = 35.0
 
     /** "para BR-262 sentido Vitória", a partir da placa (destination) da via. */
     fun signText(e: RouteEdge): String? {
@@ -125,9 +221,11 @@ object InstructionBuilder {
     }
 
     /** Avisos de terra e de caminho gravado ao entrar em [edge]. */
-    private fun warnings(out: MutableList<Instruction>, edge: RouteEdge, prev: RouteEdge?, i: Int, at: Double, motor: Boolean) {
-        if (edge.only4x4 && prev?.only4x4 != true) {
-            out += Instruction(Maneuver.AVISO_4X4, "Trecho só para 4x4", at, i, critical = true, isWarning = true)
+    private fun warnings(out: MutableList<Instruction>, edge: RouteEdge, prev: RouteEdge?, i: Int, at: Double, vehicle: Vehicle) {
+        val motor = vehicle != Vehicle.A_PE
+        if (edge.only4x4 && prev?.only4x4 != true && motor) {
+            val text = if (vehicle == Vehicle.CAMINHONETE) "Estrada muito ruim" else "Trecho só para 4x4"
+            out += Instruction(Maneuver.AVISO_4X4, text, at, i, critical = true, isWarning = true)
         }
         if ((edge.maxHeightDm in 1..29 || edge.maxWeightDt in 1..59) && motor &&
             (prev == null || prev.maxHeightDm != edge.maxHeightDm || prev.maxWeightDt != edge.maxWeightDt)
@@ -138,7 +236,7 @@ object InstructionBuilder {
             out += Instruction(Maneuver.AVISO_LIMITE, "Atenção: " + parts.joinToString(" e "), at, i, critical = true, isWarning = true)
         }
         if (edge.trail != null && prev?.trail != edge.trail) {
-            out += Instruction(Maneuver.AVISO_TRILHA, "Você está na ${edge.trail}", at, i, critical = false, isWarning = true)
+            out += Instruction(Maneuver.AVISO_TRILHA, "Trecho da ${edge.trail}", at, i, critical = false, isWarning = true)
         }
         if (edge.userRoadId != null && prev?.userRoadId != edge.userRoadId) {
             val label = edge.name?.let { "\"$it\"" } ?: "gravado por você"
@@ -158,6 +256,8 @@ object InstructionBuilder {
             if (prev != null && prev.maneuver == ins.maneuver && ins.maneuver == Maneuver.CURVA_FECHADA &&
                 ins.distance - prev.distance < 30
             ) continue
+            // A mesma frase duas vezes seguidas (duas alças da mesma saída): fica a primeira.
+            if (prev != null && prev.text == ins.text && ins.stopNumber == 0 && ins.distance - prev.distance < 150) continue
             out += ins
         }
         return out.sortedBy { it.distance }

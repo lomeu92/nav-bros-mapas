@@ -10,6 +10,8 @@ data class TrackPoint(
     val time: Long,
     /** Precisão informada pelo GPS, em metros. */
     val accuracy: Float = 5f,
+    /** Velocidade medida pelo GPS (m/s); negativa se o aparelho não informa. */
+    val speed: Float = -1f,
 ) {
     val latLon get() = LatLon(lat, lon)
 }
@@ -264,11 +266,21 @@ class RoadChanges(val upserts: List<UserRoad> = emptyList(), val removals: Set<S
  */
 class AutoRecorder(private val net: RoutingNetwork, private val processor: TrackProcessor) {
     var vehicle: Vehicle = Vehicle.CARRO
+    /** Observação dos caminhos criados a partir de agora (ex.: "Gravado na simulação"). */
+    var notes: String = ""
 
     private val run = ArrayList<TrackPoint>()
     private var lastOnRoad: TrackPoint? = null
+    private var lastFix: TrackPoint? = null
     private var growingId: String? = null
     private var committedLength = 0.0
+
+    // Parado: as posições que tremem em volta de um ponto não entram no caminho.
+    private var anchorLat = 0.0
+    private var anchorLon = 0.0
+    private var anchorCount = 0
+    /** Primeira posição fora do raio de parado; só vale se a seguinte também sair (movimento de verdade). */
+    private var pending: TrackPoint? = null
 
     /** Há um caminho novo sendo gravado agora. */
     val isRecording get() = growingId != null
@@ -280,15 +292,36 @@ class AutoRecorder(private val net: RoutingNetwork, private val processor: Track
 
     fun feed(p: TrackPoint, roads: List<UserRoad>, now: Long = System.currentTimeMillis()): RoadChanges {
         if (p.accuracy > TrackProcessor.MAX_ACCURACY) return RoadChanges()
+        val previous = lastFix
+        lastFix = p
+        // O GPS sumiu por um tempo e voltou longe: fecha o trecho onde ele estava,
+        // sem traçar uma reta por cima do mato até aqui.
+        val tail = run.lastOrNull()
+        if (tail != null && previous != null && p.time - previous.time > GAP_MS &&
+            Geo.distance(tail.lat, tail.lon, p.lat, p.lon) > GAP_DISTANCE
+        ) {
+            val closed = finish(roads, now)
+            lastOnRoad = null
+            val next = feed(p, closed.applyTo(roads), now)
+            return RoadChanges(closed.upserts + next.upserts, closed.removals + next.removals)
+        }
         val off = net.distanceToBaseRoad(p.lat, p.lon, TrackProcessor.OFF_ROAD_DISTANCE) == null
         if (!off) {
             lastOnRoad = p
             if (run.isEmpty()) return RoadChanges()
+            pending?.let { run.add(it) }
             run.add(p)
             return finish(roads, now)
         }
-        if (run.isEmpty()) lastOnRoad?.let { run.add(it) }
-        run.add(p)
+        if (run.isEmpty()) {
+            // Liga ao último ponto na estrada só se ele for de agora há pouco e ali perto.
+            lastOnRoad?.takeIf { p.time - it.time <= JOIN_MS && Geo.distance(it.lat, it.lon, p.lat, p.lon) <= JOIN_DISTANCE }
+                ?.let { run.add(it); anchorAt(it) }
+            run.add(p)
+            anchorAt(p)
+        } else if (!moved(p)) {
+            return RoadChanges()
+        }
         val pts = processor.clean(run).map { it.latLon }
         val length = Geo.length(pts)
         if (length - committedLength < GROW_STEP || pts.size < 2) return RoadChanges()
@@ -323,7 +356,7 @@ class AutoRecorder(private val net: RoutingNetwork, private val processor: Track
             is Detection.NewRoad -> {
                 val existing = id?.let { i -> roads.firstOrNull { it.id == i } }
                 val road = existing?.copy(points = d.points, updatedAt = now)
-                    ?: UserRoads.create(d.points, vehicle, now = now)
+                    ?: UserRoads.create(d.points, vehicle, notes = notes, now = now)
                 RoadChanges(upserts = listOf(road))
             }
         }
@@ -333,17 +366,59 @@ class AutoRecorder(private val net: RoutingNetwork, private val processor: Track
         val simplified = Geo.simplify(pts, TrackProcessor.SIMPLIFY_TOLERANCE)
         val existing = growingId?.let { id -> roads.firstOrNull { it.id == id } }
         if (existing != null) return existing.copy(points = simplified, updatedAt = now)
-        return UserRoads.create(simplified, vehicle, now = now).also { growingId = it.id }
+        return UserRoads.create(simplified, vehicle, notes = notes, now = now).also { growingId = it.id }
+    }
+
+    /**
+     * Decide se a posição é movimento de verdade (e a acrescenta ao trecho) ou só
+     * o tremor do GPS com o veículo parado.
+     */
+    private fun moved(p: TrackPoint): Boolean {
+        if (p.speed >= 0f && p.speed < STOPPED_SPEED) { pending = null; absorb(p); return false }
+        val radius = (2.0 * p.accuracy).coerceIn(MIN_MOVE, MAX_STOP_RADIUS)
+        val d = Geo.distance(anchorLat, anchorLon, p.lat, p.lon)
+        if (d < radius) { pending = null; absorb(p); return false }
+        val first = pending
+        if (p.speed < MOVING_SPEED && first == null) { pending = p; return false }
+        first?.let { run.add(it) }
+        pending = null
+        run.add(p)
+        anchorAt(p)
+        return true
+    }
+
+    private fun anchorAt(p: TrackPoint) { anchorLat = p.lat; anchorLon = p.lon; anchorCount = 1 }
+
+    /** Parado: o centro passa a ser a média das posições (o tremor se anula). */
+    private fun absorb(p: TrackPoint) {
+        anchorCount = (anchorCount + 1).coerceAtMost(60)
+        anchorLat += (p.lat - anchorLat) / anchorCount
+        anchorLon += (p.lon - anchorLon) / anchorCount
     }
 
     private fun reset() {
         run.clear()
         growingId = null
         committedLength = 0.0
+        pending = null
+        anchorCount = 0
     }
 
     companion object {
         /** De quantos em quantos metros o caminho em gravação é atualizado no mapa. */
         const val GROW_STEP = 150.0
+        /** GPS sem posição por mais que isto, e de volta a mais que [GAP_DISTANCE]: trechos separados. */
+        const val GAP_MS = 60_000L
+        const val GAP_DISTANCE = 300.0
+        /** O último ponto na estrada só liga o caminho se for deste tempo e desta distância. */
+        const val JOIN_MS = 30_000L
+        const val JOIN_DISTANCE = 200.0
+        /** Abaixo disto (m/s, medido pelo GPS) o veículo está parado. */
+        const val STOPPED_SPEED = 0.6f
+        /** Acima disto (m/s) uma posição só já confirma o movimento. */
+        const val MOVING_SPEED = 2.0f
+        /** Raio (m) em volta do ponto de parada em que as posições são tremor: o dobro da precisão, entre estes limites. */
+        const val MIN_MOVE = 8.0
+        const val MAX_STOP_RADIUS = 30.0
     }
 }
