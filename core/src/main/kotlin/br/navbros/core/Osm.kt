@@ -21,12 +21,23 @@ import kotlin.math.roundToLong
 interface OsmSink {
     fun looseNode(id: Long, lat: Double, lon: Double)
     fun way(refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>)
+
+    /** Nó com etiquetas (radar, lombada, porteira...); chega depois de [looseNode]. */
+    fun taggedNode(id: Long, lat: Double, lon: Double, tags: Map<String, String>) {}
+
+    /** Via com o id do OSM (quem não precisa do id fica só com [way]). */
+    fun wayWithId(id: Long, refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>) = way(refs, lat, lon, tags)
 }
 
 class OsmImporter : OsmSink {
     private val builder = GraphBuilder()
     private val nodeByCoord = LongIntMap()
     private val edges = LongIntMap()
+
+    /** Pontos na via (radar, lombada...) por coordenada, lidos antes das vias. */
+    private val featureAt = HashMap<Long, IntArray>()
+    private class Loose(val lat: Double, val lon: Double, val kind: RoadFeature, val speed: Int, val dir: Int)
+    private val looseFeatures = ArrayList<Loose>()
 
     // Nós avulsos (formato com <node> separado), por id do OSM.
     private val looseIndex = LongIntMap()
@@ -42,6 +53,9 @@ class OsmImporter : OsmSink {
     /** Junta um mapa já existente (para acrescentar áreas a ele). */
     fun addGraph(g: BaseGraph) {
         val map = IntArray(g.nodeCount) { node(g.nodeLat[it], g.nodeLon[it]) }
+        for (i in 0 until g.featureCount) {
+            builder.addFeature(map[g.featNode[i]], g.featureKind(i), g.featureSpeed(i), g.featDir[i].toInt())
+        }
         val wayMap = IntArray(g.wayClass.size) { -1 }
         for (a in 0 until g.nodeCount) {
             for (e in g.edgeStart[a] until g.edgeStart[a + 1]) {
@@ -51,7 +65,7 @@ class OsmImporter : OsmSink {
                 if (wayMap[w] < 0) {
                     wayMap[w] = builder.addWayInfo(
                         RoadClass.entries[g.wayClass[w].toInt()], Surface.entries[g.waySurface[w].toInt()],
-                        g.wayName[w].let { if (it < 0) null else g.names[it] }, g.wayFlags[w].toInt(),
+                        g.wayName[w].let { if (it < 0) null else g.names[it] }, g.wayFlags[w].toInt() and 0xFF, g.extra(w),
                     )
                 }
                 val oneway = when {
@@ -59,7 +73,9 @@ class OsmImporter : OsmSink {
                     g.edgeAgainstOneway[e] -> -1
                     else -> 0
                 }
-                segment(map[a], map[b], wayMap[w], oneway)
+                // O sentido da via no OSM é preservado (faixas e placas de cada lado).
+                if (g.edgeBackward[e]) segment(map[b], map[a], wayMap[w], -oneway)
+                else segment(map[a], map[b], wayMap[w], oneway)
             }
         }
     }
@@ -68,6 +84,14 @@ class OsmImporter : OsmSink {
     override fun looseNode(id: Long, lat: Double, lon: Double) {
         looseIndex.put(id, looseLat.size)
         looseLat.add(lat); looseLon.add(lon)
+    }
+
+    override fun taggedNode(id: Long, lat: Double, lon: Double, tags: Map<String, String>) {
+        val kind = OsmTags.feature(tags) ?: return
+        val speed = if (kind == RoadFeature.RADAR) OsmTags.maxspeed(tags) else 0
+        val dir = if (kind == RoadFeature.RADAR) OsmTags.direction(tags) else -1
+        featureAt[coordKey(lat, lon)] = intArrayOf(kind.code, speed, dir)
+        looseFeatures += Loose(lat, lon, kind, speed, dir)
     }
 
     /**
@@ -92,12 +116,77 @@ class OsmImporter : OsmSink {
         }
         if (ids.size < 2) { skipped++; return }
         ways++
-        val w = builder.addWayInfo(cls, OsmTags.surface(tags), tags["name"] ?: tags["ref"], OsmTags.flags(tags))
+        val w = builder.addWayInfo(cls, OsmTags.surface(tags), tags["name"] ?: tags["ref"], OsmTags.flags(tags), OsmTags.extra(tags))
         val oneway = OsmTags.oneway(tags, cls)
-        for (i in 1 until ids.size) segment(ids[i - 1], ids[i], w, oneway)
+        for (i in 1 until ids.size) {
+            // Trecho que encosta numa praça de pedágio ou num vau leva a marca (para evitar na rota).
+            val f = pointFlags(ids[i - 1]) or pointFlags(ids[i])
+            segment(ids[i - 1], ids[i], if (f != 0) builder.variantOf(w, f) else w, oneway)
+        }
     }
 
-    fun build(): BaseGraph = builder.build()
+    private fun pointFlags(n: Int): Int {
+        if (featureAt.isEmpty()) return 0
+        return when (featureAt[coordKey(builder.nodeLat(n), builder.nodeLon(n))]?.get(0)) {
+            RoadFeature.PEDAGIO.code -> WayFlags.TOLL
+            RoadFeature.VAU.code -> WayFlags.FORD
+            else -> 0
+        }
+    }
+
+    fun build(): BaseGraph {
+        attachFeatures()
+        return builder.build()
+    }
+
+    /**
+     * Liga cada ponto ao nó da via: o que está sobre a via vai direto; o que fica
+     * ao lado (radar no poste) vai para o nó mais próximo, até [FEATURE_SNAP_M].
+     */
+    private fun attachFeatures() {
+        if (looseFeatures.isEmpty()) return
+        // Grade dos trechos, montada só se algum ponto ficou fora da via.
+        var grid: HashMap<Long, IntList>? = null
+        val cell = 0.002
+        fun key(cy: Long, cx: Long) = (cy shl 32) xor (cx and 0xFFFFFFFFL)
+        fun index(g: HashMap<Long, IntList>, p: Int) {
+            val a = builder.segmentFrom(p); val b = builder.segmentTo(p)
+            val y0 = Math.floor(minOf(builder.nodeLat(a), builder.nodeLat(b)) / cell).toLong()
+            val y1 = Math.floor(maxOf(builder.nodeLat(a), builder.nodeLat(b)) / cell).toLong()
+            val x0 = Math.floor(minOf(builder.nodeLon(a), builder.nodeLon(b)) / cell).toLong()
+            val x1 = Math.floor(maxOf(builder.nodeLon(a), builder.nodeLon(b)) / cell).toLong()
+            if ((y1 - y0 + 1) * (x1 - x0 + 1) > 2500) return
+            for (y in y0..y1) for (x in x0..x1) g.getOrPut(key(y, x)) { IntList(4) }.add(p)
+        }
+        for (f in looseFeatures) {
+            var n = nodeByCoord.get(coordKey(f.lat, f.lon))
+            if (n < 0) {
+                // Ponto ao lado da pista (radar no poste): vai para o ponto da via em frente a ele.
+                val g = grid ?: HashMap<Long, IntList>().also { g -> for (p in 0 until builder.segmentCount) index(g, p); grid = g }
+                val cy = Math.floor(f.lat / cell).toLong(); val cx = Math.floor(f.lon / cell).toLong()
+                var best = FEATURE_SNAP_M; var bp = -1; var bt = 0.0; var blat = 0.0; var blon = 0.0
+                for (dy in -1L..1L) for (dx in -1L..1L) {
+                    val list = g[key(cy + dy, cx + dx)] ?: continue
+                    for (k in 0 until list.size) {
+                        val p = list[k]
+                        val a = builder.segmentFrom(p); val b = builder.segmentTo(p)
+                        val pr = Geo.projectOnSegment(f.lat, f.lon, builder.nodeLat(a), builder.nodeLon(a), builder.nodeLat(b), builder.nodeLon(b))
+                        if (pr.distance < best) { best = pr.distance; bp = p; bt = pr.t; blat = pr.lat; blon = pr.lon }
+                    }
+                }
+                if (bp >= 0) {
+                    val a = builder.segmentFrom(bp); val b = builder.segmentTo(bp)
+                    n = when {
+                        Geo.distance(blat, blon, builder.nodeLat(a), builder.nodeLon(a)) < 3 -> a
+                        Geo.distance(blat, blon, builder.nodeLat(b), builder.nodeLon(b)) < 3 -> b
+                        else -> builder.splitSegment(bp, blat, blon).also { index(g, builder.segmentCount - 1) }
+                    }
+                }
+            }
+            if (n >= 0) builder.addFeature(n, f.kind, f.speed, f.dir)
+        }
+        looseFeatures.clear()
+    }
 
     private fun node(lat: Double, lon: Double): Int {
         val key = coordKey(lat, lon)
@@ -118,6 +207,8 @@ class OsmImporter : OsmSink {
     }
 
     companion object {
+        const val FEATURE_SNAP_M = 30.0
+
         fun coordKey(lat: Double, lon: Double): Long =
             ((lat * 1e7).roundToLong() shl 32) xor ((lon * 1e7).roundToLong() and 0xFFFFFFFFL)
     }
@@ -171,17 +262,98 @@ object OsmTags {
         }
     }
 
+    private val CLOSED = setOf("no", "private", "agricultural", "forestry", "agricultural;forestry", "forestry;agricultural")
+    private val ONLY_LOCAL = setOf("destination", "customers", "delivery")
+
     fun flags(tags: Map<String, String>): Int {
         var f = 0
         val access = tags["access"]
-        val motor = tags["motor_vehicle"] ?: tags["vehicle"]
-        if (motor in setOf("no", "private") || (motor == null && access in setOf("no", "private"))) f = f or WayFlags.NO_MOTOR
+        val motor = tags["motor_vehicle"] ?: tags["vehicle"] ?: tags["motorcar"]
+        if (motor in CLOSED || (motor == null && access in CLOSED)) f = f or WayFlags.NO_MOTOR
+        else if (motor in ONLY_LOCAL || (motor == null && access in ONLY_LOCAL)) f = f or WayFlags.LOCAL
         val foot = tags["foot"]
         if (foot == "no" || (foot == null && access == "no")) f = f or WayFlags.NO_FOOT
+        val smooth = tags["smoothness"]
         if (tags["tracktype"] in setOf("grade4", "grade5") ||
-            tags["smoothness"] in setOf("bad", "very_bad", "horrible", "very_horrible", "impassable")
+            smooth in setOf("bad", "very_bad", "horrible", "very_horrible", "impassable")
         ) f = f or WayFlags.ROUGH
+        if (smooth in setOf("very_horrible", "impassable") || tags["4wd_only"] in setOf("yes", "recommended")) f = f or WayFlags.VERY_ROUGH
+        if (f and WayFlags.ROUGH == 0 &&
+            (tags["tracktype"] in setOf("grade1", "grade2") || smooth in setOf("excellent", "good", "intermediate"))
+        ) f = f or WayFlags.FIRM
+        if (tags["toll"] == "yes") f = f or WayFlags.TOLL
+        if (tags["ford"] in setOf("yes", "stepping_stones")) f = f or WayFlags.FORD
         return f
+    }
+
+    /** Número em km/h de "60", "60 km/h", "BR:urban"... (0 = desconhecido). */
+    fun speedValue(v: String?): Int {
+        if (v == null) return 0
+        val n = Regex("^\\s*(\\d{1,3})").find(v)?.groupValues?.get(1)?.toIntOrNull() ?: return 0
+        val kmh = if (v.contains("mph")) (n * 1.609).toInt() else n
+        return if (kmh in 5..150) kmh else 0
+    }
+
+    /** Limite da via: o geral, ou o menor dos dois sentidos. */
+    fun maxspeed(tags: Map<String, String>): Int {
+        speedValue(tags["maxspeed"]).let { if (it > 0) return it }
+        val f = speedValue(tags["maxspeed:forward"]); val b = speedValue(tags["maxspeed:backward"])
+        return when {
+            f > 0 && b > 0 -> minOf(f, b)
+            else -> maxOf(f, b)
+        }
+    }
+
+    /** Medida em décimos (3.5 → 35; "3,5 m"; "10 t"); 0 = sem limite ou não entendido. */
+    private fun tenths(v: String?, max: Double): Int {
+        if (v == null) return 0
+        val n = Regex("(\\d+(?:[.,]\\d+)?)").find(v)?.groupValues?.get(1)?.replace(',', '.')?.toDoubleOrNull() ?: return 0
+        if (n <= 0 || n > max) return 0
+        return Math.round(n * 10).toInt().coerceIn(1, 255)
+    }
+
+    fun extra(tags: Map<String, String>): WayExtra {
+        val dest = listOfNotNull(tags["destination:ref"], tags["destination"]?.replace(";", ", "))
+        val ref = tags["ref"]?.replace(";", " / ")
+        val e = WayExtra(
+            maxspeed = maxspeed(tags),
+            ref = ref.takeIf { tags["name"] != null },
+            destination = if (dest.isEmpty()) null else (tags["destination:ref"] ?: "") + "|" + (tags["destination"]?.replace(";", ", ") ?: ""),
+            lanesForward = tags["turn:lanes:forward"] ?: tags["turn:lanes"],
+            lanesBackward = tags["turn:lanes:backward"],
+            maxHeightDm = tenths(tags["maxheight"], 25.0),
+            maxWeightDt = tenths(tags["maxweight"], 25.0),
+            trail = tags[TRAIL_TAG],
+        )
+        return if (e == WayExtra.NONE) WayExtra.NONE else e
+    }
+
+    /** Etiqueta que o gerador do mapa acrescenta às vias de trilhas e rotas turísticas. */
+    const val TRAIL_TAG = "navbros:trilha"
+
+    /** Ponto na via descrito pelas etiquetas de um nó. */
+    fun feature(tags: Map<String, String>): RoadFeature? {
+        val hw = tags["highway"]
+        return when {
+            hw == "speed_camera" || tags["enforcement"] == "maxspeed" -> RoadFeature.RADAR
+            tags["barrier"] == "toll_booth" -> RoadFeature.PEDAGIO
+            tags["railway"] == "level_crossing" -> RoadFeature.PASSAGEM_NIVEL
+            tags["ford"] in setOf("yes", "stepping_stones") -> RoadFeature.VAU
+            tags["barrier"] == "cattle_grid" -> RoadFeature.MATA_BURRO
+            tags["barrier"] in setOf("gate", "lift_gate", "swing_gate") -> RoadFeature.PORTEIRA
+            tags["traffic_calming"] in setOf("bump", "hump", "table", "cushion", "yes", "dip") -> RoadFeature.LOMBADA
+            hw == "traffic_signals" -> RoadFeature.SEMAFORO
+            else -> null
+        }
+    }
+
+    /** Sentido do radar em graus (direction=90 ou N/NE...); -1 = qualquer. */
+    fun direction(tags: Map<String, String>): Int {
+        val v = (tags["direction"] ?: tags["camera:direction"])?.trim() ?: return -1
+        v.toDoubleOrNull()?.let { return (((it % 360) + 360) % 360).toInt() }
+        val card = listOf("N", "NNE", "NE", "ENE", "E", "ESE", "SE", "SSE", "S", "SSW", "SW", "WSW", "W", "WNW", "NW", "NNW")
+        val i = card.indexOf(v.uppercase())
+        return if (i >= 0) (i * 22.5).toInt() else -1
     }
 
     fun oneway(tags: Map<String, String>, cls: RoadClass): Int = when (tags["oneway"]) {
@@ -211,6 +383,8 @@ object OsmXmlReader {
         var ways = 0
         val x = XmlScanner(reader)
         var inWay = false
+        var wayId = 0L
+        var nodeId = 0L; var nodeLat = Double.NaN; var nodeLon = Double.NaN; var inNode = false
         val refs = ArrayList<Long>()
         val lats = DoubleList()
         val lons = DoubleList()
@@ -226,10 +400,14 @@ object OsmXmlReader {
                         val id = x.attr("id")?.toLongOrNull()
                         val la = x.attr("lat")?.toDoubleOrNull()
                         val lo = x.attr("lon")?.toDoubleOrNull()
-                        if (id != null && la != null && lo != null) importer.looseNode(id, la, lo)
+                        if (id != null && la != null && lo != null) {
+                            importer.looseNode(id, la, lo)
+                            inNode = true; nodeId = id; nodeLat = la; nodeLon = lo; tags.clear()
+                        }
                     }
                     "way" -> {
                         inWay = true; refs.clear(); lats.truncate(0); lons.truncate(0); tags.clear(); hasGeom = false
+                        wayId = x.attr("id")?.toLongOrNull() ?: 0L
                     }
                     "nd" -> if (inWay) {
                         refs.add(x.attr("ref")?.toLongOrNull() ?: 0L)
@@ -238,7 +416,7 @@ object OsmXmlReader {
                         if (la != null && lo != null) hasGeom = true
                         lats.add(la ?: Double.NaN); lons.add(lo ?: Double.NaN)
                     }
-                    "tag" -> if (inWay) {
+                    "tag" -> if (inWay || inNode) {
                         val k = x.attr("k"); val v = x.attr("v")
                         if (k != null && v != null) tags[k] = v
                     }
@@ -247,10 +425,15 @@ object OsmXmlReader {
                 XmlScanner.TEXT -> remark?.append(x.text)
                 XmlScanner.END -> when (x.name) {
                     "osm" -> complete = true
+                    "node" -> if (inNode) {
+                        inNode = false
+                        if (tags.isNotEmpty()) importer.taggedNode(nodeId, nodeLat, nodeLon, tags)
+                    }
                     "way" -> if (inWay) {
                         inWay = false
                         ways++
-                        importer.way(
+                        importer.wayWithId(
+                            wayId,
                             refs.toLongArray(),
                             if (hasGeom) lats.toArray() else null,
                             if (hasGeom) lons.toArray() else null,

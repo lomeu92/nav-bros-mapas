@@ -164,33 +164,78 @@ object UserRoadStore {
         }
     }
 
+    /**
+     * Lê o arquivo de caminhos. Um caminho com defeito (arquivo cortado, número
+     * inválido, coordenada fora do mundo) é pulado: os outros continuam valendo.
+     */
     fun read(text: String): List<UserRoad> {
         val lines = text.lines()
         if (lines.firstOrNull()?.trim() != HEADER) return emptyList()
         val out = ArrayList<UserRoad>()
         var head: List<String>? = null
+        var broken = false
         val pts = ArrayList<LatLon>()
         for (line in lines.drop(1)) {
             when {
-                line.startsWith("CAMINHO|") -> { head = line.split('|'); pts.clear() }
-                line.startsWith("P|") -> line.split('|').let { pts += LatLon(it[1].toDouble(), it[2].toDouble()) }
+                line.startsWith("CAMINHO|") -> { head = line.split('|'); pts.clear(); broken = false }
+                line.startsWith("P|") -> {
+                    val f = line.split('|')
+                    val lat = f.getOrNull(1)?.toDoubleOrNull()
+                    val lon = f.getOrNull(2)?.toDoubleOrNull()
+                    if (lat != null && lon != null && validPoint(lat, lon)) pts += LatLon(lat, lon) else broken = true
+                }
                 line == "FIM" -> {
                     val h = head ?: continue
-                    out += UserRoad(
-                        id = h[1], name = dec(h[2]), recordedWith = Vehicle.valueOf(h[3]),
-                        vehicles = h[4].split(',').filter { it.isNotBlank() }.map { Vehicle.valueOf(it) }.toSet(),
-                        surface = Surface.valueOf(h[5]), notes = dec(h[6]), author = dec(h[7]),
-                        createdAt = h[8].toLong(), updatedAt = h[9].toLong(), passes = h[10].toInt(),
-                        alert = h.getOrNull(11)?.let { dec(it) } ?: "",
-                        reviewed = h.getOrNull(12)?.toBoolean() ?: true,
-                        points = pts.toList(),
-                    )
                     head = null
+                    if (broken || pts.size < 2) continue
+                    try {
+                        out += UserRoad(
+                            id = h[1], name = dec(h[2]), recordedWith = Vehicle.valueOf(h[3]),
+                            vehicles = h[4].split(',').filter { it.isNotBlank() }.map { Vehicle.valueOf(it) }.toSet(),
+                            surface = Surface.valueOf(h[5]), notes = dec(h[6]), author = dec(h[7]),
+                            createdAt = h[8].toLong(), updatedAt = h[9].toLong(), passes = h[10].toInt(),
+                            alert = h.getOrNull(11)?.let { dec(it) } ?: "",
+                            reviewed = h.getOrNull(12)?.toBoolean() ?: true,
+                            points = pts.toList(),
+                        )
+                    } catch (e: RuntimeException) { /* cabeçalho com defeito: pula este caminho */ }
                 }
             }
         }
         return out
     }
+
+    /** Coordenada que dá para usar (sem NaN, dentro do mundo). */
+    fun validPoint(lat: Double, lon: Double) =
+        lat.isFinite() && lon.isFinite() && lat in -90.0..90.0 && lon in -180.0..180.0
+
+    private fun valid(r: UserRoad) = r.id.isNotBlank() && r.points.size >= 2 && r.points.all { validPoint(it.lat, it.lon) }
+
+    /** Resultado de receber caminhos de outra pessoa. */
+    class Merge(val roads: List<UserRoad>, val added: Int, val updated: Int, val kept: Int)
+
+    /**
+     * Junta caminhos recebidos ([incoming]) aos do celular: os novos entram; um
+     * caminho que já existe (mesmo id) só é trocado se o recebido for mais recente.
+     */
+    fun merge(local: List<UserRoad>, incoming: List<UserRoad>): Merge {
+        val byId = LinkedHashMap<String, UserRoad>()
+        for (r in local) byId[r.id] = r
+        var added = 0; var updated = 0; var kept = 0
+        for (r in incoming) {
+            if (!valid(r)) continue
+            val old = byId[r.id]
+            when {
+                old == null -> { byId[r.id] = r; added++ }
+                r.updatedAt > old.updatedAt -> { byId[r.id] = r; updated++ }
+                else -> kept++
+            }
+        }
+        return Merge(byId.values.toList(), added, updated, kept)
+    }
+
+    /** O texto parece um arquivo de caminhos do nav-bros. */
+    fun looksLike(start: String) = start.trimStart().startsWith(HEADER)
 
     private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")
     private fun dec(s: String) = java.net.URLDecoder.decode(s, "UTF-8")

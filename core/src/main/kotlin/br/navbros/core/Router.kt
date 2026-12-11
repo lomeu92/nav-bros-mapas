@@ -13,10 +13,30 @@ class RouteEdge(
     val length: Double,
     val seconds: Double,
     val alert: String? = null,
+    /** Limite de velocidade (km/h; 0 = desconhecido). */
+    val maxspeed: Int = 0,
+    val ref: String? = null,
+    val destination: String? = null,
+    val lanes: String? = null,
+    val maxHeightDm: Int = 0,
+    val maxWeightDt: Int = 0,
+    val trail: String? = null,
 ) {
     val isRough get() = flags and WayFlags.ROUGH != 0
     val isDirt get() = surface == Surface.UNPAVED || isRough
+    val only4x4 get() = flags and WayFlags.VERY_ROUGH != 0
+    val isFord get() = flags and WayFlags.FORD != 0
 }
+
+/** Ponto na rota que merece aviso (radar, lombada, pedágio...). */
+class RouteFeature(
+    val kind: RoadFeature,
+    /** Distância desde o início da rota. */
+    val along: Double,
+    val pointIndex: Int,
+    /** Limite do radar (km/h; 0 = desconhecido). */
+    val speed: Int = 0,
+)
 
 class Route(
     val points: List<LatLon>,
@@ -32,7 +52,12 @@ class Route(
     val endGap: Double,
     val profile: Profile,
     val nodeDegree: IntArray,
+    /** Pontos de aviso ao longo da rota, em ordem. */
+    val features: List<RouteFeature> = emptyList(),
 ) {
+    /** Quantos de cada tipo a rota tem (para o resumo). */
+    fun featureCount(k: RoadFeature) = features.count { it.kind == k }
+
     val distance get() = cumulative.last()
     val duration get() = cumulativeSeconds.last()
     val instructions: List<Instruction> = InstructionBuilder.build(this)
@@ -140,7 +165,7 @@ class Router(private val net: RoutingNetwork) {
             val gu = g[u]
             net.forEachEdge(u) { v, code, length ->
                 if (!closed[v]) {
-                    val c = net.cost(code, length, profile)
+                    val c = net.cost(code, length, profile) + net.nodeDelay(v, profile)
                     if (c.isFinite()) {
                         val ng = gu + c
                         if (ng < g[v]) {
@@ -181,21 +206,59 @@ class Router(private val net: RoutingNetwork) {
         val edges = ArrayList<RouteEdge>(codes.size)
         val cum = DoubleArray(nodes.size)
         val cumSec = DoubleArray(nodes.size)
+        val features = ArrayList<RouteFeature>()
+        val base = net.base
         for (k in 0 until codes.size) {
             val code = codes[k]
             val info = net.edgeInfo(code)
             val len = net.edgeLength(code)
-            val sec = profile.seconds(len, info.roadClass, info.surface, info.flags, info.vehicleMask)
+            var sec = profile.seconds(len, info.roadClass, info.surface, info.flags, info.vehicleMask, info.maxspeed)
+            // Pontos no nó de chegada deste trecho.
+            val node = nodes[k + 1]
+            if (node < base.nodeCount && base.featureCount > 0) {
+                var f = base.firstFeatureAt(node)
+                while (f >= 0 && f < base.featureCount && base.featNode[f] == node) {
+                    val kind = base.featureKind(f)
+                    val dir = base.featDir[f].toInt()
+                    // Radar que fiscaliza o outro sentido não interessa.
+                    val bearing = Geo.bearing(points[k], points[k + 1])
+                    val sameWay = dir < 0 || kotlin.math.abs(Geo.turnAngle(bearing, dir.toDouble())) <= 70
+                    if (kind != RoadFeature.RADAR || sameWay) {
+                        val speed = if (kind == RoadFeature.RADAR) base.featureSpeed(f).takeIf { it > 0 } ?: info.maxspeed else 0
+                        features += RouteFeature(kind, cum[k] + len, k + 1, speed)
+                    }
+                    f++
+                }
+                sec += net.nodeDelay(node, profile)
+            }
             edges.add(
                 RouteEdge(
                     info.roadClass, profile.effectiveSurface(info.roadClass, info.surface), info.flags,
                     info.name, info.userRoadId, len, sec, info.alert,
+                    info.maxspeed, info.ref, info.destination, info.lanes, info.maxHeightDm, info.maxWeightDt, info.trail,
                 ),
             )
             cum[k + 1] = cum[k] + len
             cumSec[k + 1] = cumSec[k] + sec
         }
+        // Via marcada como vau sem o ponto do vau nela: aviso na entrada. (Os trechos vizinhos
+        // de um ponto de vau também ficam marcados; aí o ponto já basta.)
+        var k = 0
+        while (k < edges.size) {
+            if (!edges[k].isFord) { k++; continue }
+            var e = k
+            while (e + 1 < edges.size && edges[e + 1].isFord) e++
+            val from = cum[k]; val to = cum[e + 1]
+            if (features.none { it.kind == RoadFeature.VAU && it.along >= from - 1 && it.along <= to + 1 }) {
+                features += RouteFeature(RoadFeature.VAU, from, k)
+            }
+            k = e + 1
+        }
+        features.sortBy { it.along }
+        // O mesmo ponto pode vir duas vezes (nó e via; os dois lados da pista): fica um só.
+        val unique = ArrayList<RouteFeature>()
+        for (f in features) if (unique.none { it.kind == f.kind && f.along - it.along < 60 }) unique += f
         val endGap = Geo.distance(points.last(), waypoints.last())
-        return Route(points, edges, cum, cumSec, stops, waypoints, endGap, profile, degree)
+        return Route(points, edges, cum, cumSec, stops, waypoints, endGap, profile, degree, unique)
     }
 }

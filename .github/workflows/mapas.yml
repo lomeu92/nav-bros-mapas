@@ -1,5 +1,9 @@
-# Gera o mapa offline do nav-bros a partir do OpenStreetMap e publica os
-# quadrados na release "sudeste", de onde o app baixa.
+# Gera o mapa offline do nav-bros a partir do OpenStreetMap e publica nas
+# releases de onde o app baixa:
+#   sudeste-2        quadrados das estradas no formato 2 (radares, limites...) e indice.txt
+#   sudeste          relevo (r_*.jpg, relevo.txt) e os quadrados antigos (formato 1, congelados
+#                    para os apps até a 0.7.x, que não leem o formato novo)
+#   sudeste-lugares  lugares (l_*, lugares.txt) e áreas (a_*, areas.txt)
 name: Gerar mapa do Sudeste
 
 on:
@@ -56,8 +60,7 @@ jobs:
       - name: Gerar o relevo
         run: mapas/relevo.sh saida/indice.txt saida
 
-      # Cada release do GitHub aceita no máximo 1000 arquivos: estradas e relevo
-      # ficam na "sudeste" (2 × 387) e os lugares na "sudeste-lugares".
+      # Cada release do GitHub aceita no máximo 1000 arquivos.
       - name: Publicar nas releases
         env:
           GH_TOKEN: ${{ github.token }}
@@ -95,19 +98,23 @@ jobs:
             echo "$rel: $n enviados, $pulados iguais aos publicados"
           }
           garantir sudeste "Mapa do Sudeste"
+          garantir sudeste-2 "Mapa do Sudeste (formato 2)"
           garantir sudeste-lugares "Lugares do Sudeste"
           # Lugares que ficaram na release principal numa tentativa anterior: liberam espaço.
           gh release view sudeste --json assets --jq '.assets[].name' | grep '^l_' | while read -r a; do
             gh release delete-asset sudeste "$a" -y && sleep 1
           done
           publicados sudeste
+          publicados sudeste-2
           publicados sudeste-lugares
           # Arquivos primeiro e os índices por último: o app nunca vê índice apontando para arquivo inexistente.
-          publicar sudeste saida/*.navg saida/r_*.jpg
-          publicar sudeste-lugares saida/l_*.txt.gz
+          publicar sudeste-2 saida/*.navg
+          publicar sudeste saida/r_*.jpg
+          publicar sudeste-lugares saida/l_*.txt.gz saida/a_*.bin.gz
           enviar sudeste-lugares saida/lugares.txt
+          enviar sudeste-lugares saida/areas.txt
           enviar sudeste saida/relevo.txt
-          enviar sudeste saida/indice.txt
+          enviar sudeste-2 saida/indice.txt
           echo "Publicados: $(wc -l < saida/indice.txt) quadrados, $(du -sh saida | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
 
       # O GitHub desliga a execução mensal de repositórios sem nenhuma alteração

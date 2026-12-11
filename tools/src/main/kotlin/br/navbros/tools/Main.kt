@@ -25,7 +25,9 @@ import kotlin.system.exitProcess
 fun main(args: Array<String>) {
     when (args.firstOrNull()) {
         "importar" -> if (args.size == 3) importOsm(File(args[1]), File(args[2])) else usage()
-        "fatiar" -> if (args.size == 3) splitTiles(File(args[1]), args[2].toDouble()) else usage()
+        "fatiar" -> if (args.size in 3..4) splitTiles(File(args[1]), args[2].toDouble(), args.getOrNull(3)?.let { readTrails(File(it)) } ?: emptyMap()) else usage()
+        "trilhas" -> if (args.size == 2) trails(File(args[1])) else usage()
+        "areas" -> if (args.size == 3) splitAreas(File(args[1]), args[2].toDouble()) else usage()
         "lugares" -> if (args.size == 3) splitPlaces(File(args[1]), args[2].toDouble()) else usage()
         "quadrado" -> if (args.size == 6) importTile(args[1], File(args[2]), args[3].toDouble(), args[4].toDouble(), args[5].toDouble()) else usage()
         "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
@@ -40,8 +42,11 @@ private fun usage() {
         """
         Uso:
           importar <entrada.osm> <saida.navg>   Converte um arquivo OSM XML no mapa do app
-          fatiar <saida> <passo>                 Lê do stdin estradas com coordenadas (osmium add-locations-to-ways),
+          fatiar <saida> <passo> [trilhas.txt]   Lê do stdin estradas com coordenadas (osmium add-locations-to-ways),
                                                  separa em quadrados e converte cada um (pouca memória)
+          trilhas <saida.txt>                    Lê do stdin relações route=* em OPL e grava as vias de cada trilha
+          areas <saida> <passo>                  Lê do stdin o GeoJSON (osmium export -f geojsonseq) e grava a água,
+                                                 parques, rios e municípios de cada quadrado em a_<quadrado>.bin.gz
           lugares <saida> <passo>                Lê do stdin pontos e áreas com coordenadas e grava os lugares
                                                  (cidades, bairros, comércio) de cada quadrado em l_<quadrado>.txt.gz
           quadrado <entrada.osm|-> <saida> <sul> <oeste> <passo>   Converte um quadrado (- = ler do stdin) e acrescenta ao indice.txt
@@ -84,7 +89,7 @@ fun importFolder(input: File, output: File, step: Double) {
  * arquivo de cada quadrado que ela toca e depois converte os quadrados um a
  * um. A memória fica pequena mesmo para o Sudeste inteiro.
  */
-fun splitTiles(output: File, step: Double) {
+fun splitTiles(output: File, step: Double, trails: Map<Long, String> = emptyMap()) {
     val tmp = File(output, "fatias").apply { mkdirs() }
     val writers = HashMap<String, java.io.Writer>()
     fun key(lat: Double, lon: Double): String {
@@ -94,9 +99,27 @@ fun splitTiles(output: File, step: Double) {
     }
     fun esc(v: String) = v.replace("&", "&amp;").replace("\"", "&quot;").replace("<", "&lt;").replace(">", "&gt;")
     var ways = 0L
+    var points = 0L
+    fun writer(k: String) = writers.getOrPut(k) {
+        java.io.BufferedWriter(java.io.OutputStreamWriter(FileOutputStream(File(tmp, "$k.osm")), Charsets.UTF_8), 1 shl 15)
+            .also { it.write("<osm>\n") }
+    }
     val sink = object : br.navbros.core.OsmSink {
         override fun looseNode(id: Long, lat: Double, lon: Double) {}
-        override fun way(refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>) {
+
+        // Radar, lombada, pedágio, porteira...: vão para o quadrado antes das vias (o importador precisa deles primeiro).
+        override fun taggedNode(id: Long, lat: Double, lon: Double, tags: Map<String, String>) {
+            br.navbros.core.OsmTags.feature(tags) ?: return
+            val sb = StringBuilder(" <node id=\"").append(id).append("\" lat=\"").append(lat).append("\" lon=\"").append(lon).append("\">")
+            for ((k, v) in tags) sb.append("<tag k=\"").append(esc(k)).append("\" v=\"").append(esc(v)).append("\"/>")
+            sb.append("</node>\n")
+            writer(key(lat, lon)).write(sb.toString())
+            points++
+        }
+
+        override fun way(refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>) = wayWithId(0, refs, lat, lon, tags)
+
+        override fun wayWithId(id: Long, refs: LongArray, lat: DoubleArray?, lon: DoubleArray?, tags: Map<String, String>) {
             if (lat == null || lon == null || br.navbros.core.OsmTags.roadClass(tags) == null) return
             val keys = HashSet<String>()
             for (i in lat.indices) if (!lat[i].isNaN()) keys += key(lat[i], lon[i])
@@ -107,20 +130,16 @@ fun splitTiles(output: File, step: Double) {
                 sb.append("  <nd ref=\"").append(refs[i]).append("\" lat=\"").append(lat[i]).append("\" lon=\"").append(lon[i]).append("\"/>\n")
             }
             for ((k, v) in tags) sb.append("  <tag k=\"").append(esc(k)).append("\" v=\"").append(esc(v)).append("\"/>\n")
+            trails[id]?.let { sb.append("  <tag k=\"").append(br.navbros.core.OsmTags.TRAIL_TAG).append("\" v=\"").append(esc(it)).append("\"/>\n") }
             sb.append(" </way>\n")
             val text = sb.toString()
-            for (k in keys) {
-                writers.getOrPut(k) {
-                    java.io.BufferedWriter(java.io.OutputStreamWriter(FileOutputStream(File(tmp, "$k.osm")), Charsets.UTF_8), 1 shl 15)
-                        .also { it.write("<osm>\n") }
-                }.write(text)
-            }
+            for (k in keys) writer(k).write(text)
             if (++ways % 500_000 == 0L) println("  $ways vias lidas, ${writers.size} quadrados")
         }
     }
     OsmXmlReader.read(System.`in`.buffered(1 shl 16), sink)
     for (w in writers.values) { w.write("</osm>\n"); w.close() }
-    println("== $ways vias em ${writers.size} quadrados; convertendo")
+    println("== $ways vias e $points pontos (radares, lombadas...) em ${writers.size} quadrados; convertendo")
     for (f in tmp.listFiles()!!.sortedBy { it.name }) {
         val (south, west) = f.name.removeSuffix(".osm").split("_").map { it.toDouble() }
         importTile(f.path, output, south, west, step)
@@ -167,7 +186,7 @@ fun importTile(input: String, output: File, south: Double, west: Double, step: D
     FileOutputStream(out).use { g.write(it) }
     val area = br.navbros.core.MapArea(south, west, south + step, west + step)
     File(output, "indice.txt").appendText("${area.encode()};${out.name};${out.length()};${importer.ways}\n")
-    println("$name: ${importer.ways} vias, ${g.nodeCount} nós, ${out.length() / 1000} kB")
+    println("$name: ${importer.ways} vias, ${g.nodeCount} nós, ${g.featureCount} pontos, ${out.length() / 1000} kB")
 }
 
 // ----------------------------------------------------------------- medições

@@ -25,6 +25,11 @@ class NavState(
     val arrived: Boolean,
     /** Parada alcançada nesta atualização (0 = nenhuma). */
     val reachedStop: Int,
+    /** Limite de velocidade do trecho atual (km/h; 0 = desconhecido). */
+    val speedLimit: Int = 0,
+    /** Próximo ponto de aviso à frente (radar, lombada...) e a distância até ele. */
+    val nextFeature: RouteFeature? = null,
+    val distanceToFeature: Double = 0.0,
 )
 
 /** Acompanha o avanço do usuário ao longo de uma rota. */
@@ -71,6 +76,8 @@ class NavigationSession(val route: Route) {
             }
         }
 
+        val feature = route.features.firstOrNull { it.along > along - 5 }
+
         val endReached = route.distance - along <= ARRIVAL_DISTANCE
         val target = route.waypoints.last()
         val gap = Geo.distance(lat, lon, target.lat, target.lon)
@@ -95,6 +102,9 @@ class NavigationSession(val route: Route) {
             compassDistance = gap,
             arrived = arrived,
             reachedStop = reached,
+            speedLimit = route.edges.getOrNull(bestSeg)?.maxspeed ?: 0,
+            nextFeature = feature,
+            distanceToFeature = feature?.let { (it.along - along).coerceAtLeast(0.0) } ?: 0.0,
         )
     }
 
@@ -115,8 +125,72 @@ enum class VoiceMode(val label: String) {
 class VoiceGuide(var mode: VoiceMode = VoiceMode.COMPLETA) {
     private val spoken = HashSet<String>()
     private var lastOffRoute = false
+    private var lastBump = -1e9
+    private var overCount = 0
+    private var lastSpeedWarn = Long.MIN_VALUE / 2
 
-    fun reset() { spoken.clear(); lastOffRoute = false }
+    fun reset() { spoken.clear(); lastOffRoute = false; lastBump = -1e9; overCount = 0 }
+
+    /**
+     * Aviso de excesso de velocidade: só depois de 3 leituras seguidas acima do
+     * limite (com a tolerância do radar) e no máximo uma vez por minuto.
+     */
+    fun speedAlert(limit: Int, speedMps: Double, nowMs: Long): String? {
+        if (mode == VoiceMode.DESLIGADA || limit <= 0) { overCount = 0; return null }
+        val kmh = speedMps * 3.6
+        overCount = if (kmh > speedTolerance(limit)) overCount + 1 else 0
+        if (overCount < 3 || nowMs - lastSpeedWarn < 60_000) return null
+        lastSpeedWarn = nowMs
+        return "Atenção à velocidade. O limite é $limit."
+    }
+
+    /** Frases para os pontos à frente na rota (radar, pedágio, porteira...). */
+    fun featurePhrases(route: Route, along: Double, speedMps: Double): List<String> {
+        if (mode == VoiceMode.DESLIGADA) return emptyList()
+        val out = ArrayList<String>()
+        val speed = speedMps.coerceAtLeast(8.0)
+        for (f in route.features) {
+            val d = f.along - along
+            if (d < 0) continue
+            if (d > 1500) break
+            val k = f.kind
+            if (k.warnAt <= 0) continue
+            val at = when (k) {
+                RoadFeature.RADAR -> maxOf(k.warnAt, speed * 20)
+                RoadFeature.PEDAGIO -> k.warnAt
+                else -> maxOf(k.warnAt, speed * 10)
+            }
+            if (d > at) continue
+            if (!once("f-${f.pointIndex}-${k.code}")) continue
+            // Lombadas em sequência (quebra-molas a cada quarteirão): avisa só a primeira.
+            if (k == RoadFeature.LOMBADA) {
+                val near = f.along - lastBump < 400
+                lastBump = f.along
+                if (near) continue
+            }
+            out += featurePhrase(f, d)
+        }
+        return out
+    }
+
+    companion object {
+        /** Acima disto (km/h) a velocidade conta como excesso: limite + 7%, como a tolerância dos radares. */
+        fun speedTolerance(limit: Int) = limit * 1.07 + 1
+
+        fun featurePhrase(f: RouteFeature, d: Double): String {
+            val em = if (d < 60) "agora" else "em ${Format.spokenDistance(d)}"
+            return when (f.kind) {
+                RoadFeature.RADAR -> "Radar $em" + if (f.speed > 0) ", limite ${f.speed}." else "."
+                RoadFeature.LOMBADA -> "Lombada $em."
+                RoadFeature.PEDAGIO -> "Pedágio $em."
+                RoadFeature.PORTEIRA -> "Porteira $em."
+                RoadFeature.MATA_BURRO -> "Mata-burro $em."
+                RoadFeature.VAU -> "Travessia de rio sem ponte $em. Confira a profundidade antes de passar."
+                RoadFeature.PASSAGEM_NIVEL -> "Passagem de trem $em. Pare, olhe e escute."
+                RoadFeature.SEMAFORO -> "Semáforo $em."
+            }
+        }
+    }
 
     /** Frases a falar agora (normalmente nenhuma ou uma). */
     fun phrases(state: NavState, speedMps: Double, instructions: List<Instruction>): List<String> {
@@ -155,4 +229,65 @@ class VoiceGuide(var mode: VoiceMode = VoiceMode.COMPLETA) {
     }
 
     private fun once(key: String) = spoken.add(key)
+}
+
+/**
+ * Dirigindo sem rota: descobre o limite da via em que o carro está e avisa os
+ * radares à frente, no mesmo sentido.
+ */
+class FreeDrive(private val net: RoutingNetwork) {
+    class State(val speedLimit: Int, val radarDistance: Double, val radarSpeed: Int)
+
+    private val radars = HashMap<Long, IntList>()
+    private val announced = HashMap<Int, Long>()
+    private var lastLimit = 0
+    private var lastLimitAt = 0L
+
+    init {
+        val g = net.base
+        for (i in 0 until g.featureCount) if (g.featureKind(i) == RoadFeature.RADAR) {
+            val n = g.featNode[i]
+            radars.getOrPut(cell(g.nodeLat[n], g.nodeLon[n])) { IntList(4) }.add(i)
+        }
+    }
+
+    private fun cell(lat: Double, lon: Double) = (Math.floor(lat / 0.01).toLong() shl 32) xor (Math.floor(lon / 0.01).toLong() and 0xFFFFFFFFL)
+
+    /** Estado e frases a falar ([bearing] = rumo do GPS; null se parado). */
+    fun update(lat: Double, lon: Double, bearing: Double?, speedMps: Double, nowMs: Long): Pair<State, List<String>> {
+        val phrases = ArrayList<String>()
+        if (bearing == null || speedMps < 3) return State(lastLimit.takeIf { nowMs - lastLimitAt < 30_000 } ?: 0, 0.0, 0) to phrases
+        val road = net.baseRoadAt(lat, lon, bearing)
+        if (road != null) { lastLimit = road.maxspeed; lastLimitAt = nowMs }
+        else if (nowMs - lastLimitAt > 15_000) lastLimit = 0
+        var bestD = Double.MAX_VALUE; var best = -1
+        val g = net.base
+        val cy = Math.floor(lat / 0.01).toLong(); val cx = Math.floor(lon / 0.01).toLong()
+        for (dy in -1..1) for (dx in -1..1) {
+            val list = radars[((cy + dy) shl 32) xor ((cx + dx) and 0xFFFFFFFFL)] ?: continue
+            for (k in 0 until list.size) {
+                val i = list[k]
+                val n = g.featNode[i]
+                val d = Geo.distance(lat, lon, g.nodeLat[n], g.nodeLon[n])
+                if (d > 800 || d >= bestD) continue
+                // À frente (no rumo do carro) e fiscalizando este sentido.
+                val toRadar = Geo.bearing(lat, lon, g.nodeLat[n], g.nodeLon[n])
+                if (d > 30 && kotlin.math.abs(Geo.turnAngle(bearing, toRadar)) > 25) continue
+                val dir = g.featDir[i].toInt()
+                if (dir >= 0 && kotlin.math.abs(Geo.turnAngle(bearing, dir.toDouble())) > 70) continue
+                bestD = d; best = i
+            }
+        }
+        var radarSpeed = 0
+        if (best >= 0) {
+            radarSpeed = g.featureSpeed(best).takeIf { it > 0 } ?: lastLimit
+            val warnAt = maxOf(RoadFeature.RADAR.warnAt, speedMps * 20)
+            val last = announced[best]
+            if (bestD <= warnAt && (last == null || nowMs - last > 600_000)) {
+                announced[best] = nowMs
+                phrases += VoiceGuide.featurePhrase(RouteFeature(RoadFeature.RADAR, 0.0, 0, radarSpeed), bestD)
+            }
+        }
+        return State(lastLimit, if (best >= 0) bestD else 0.0, radarSpeed) to phrases
+    }
 }

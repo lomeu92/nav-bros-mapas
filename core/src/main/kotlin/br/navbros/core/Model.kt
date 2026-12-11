@@ -34,6 +34,69 @@ object WayFlags {
 
     /** Estrada ruim (tracktype grade4/5 ou smoothness ruim). */
     const val ROUGH = 4
+
+    /** Trecho com pedágio (praça de pedágio ou via toll=yes). */
+    const val TOLL = 8
+
+    /** Travessia de rio sem ponte (vau). */
+    const val FORD = 16
+
+    /** Só para 4x4 (smoothness muito ruim, 4wd_only). */
+    const val VERY_ROUGH = 32
+
+    /** Terra firme e boa (tracktype grade1/2, smoothness boa). */
+    const val FIRM = 64
+
+    /** Só para quem vai até ali (access=destination): não serve de passagem. */
+    const val LOCAL = 128
+}
+
+/** Pontos na via que merecem aviso ou que atrasam a viagem. */
+enum class RoadFeature(
+    val code: Int,
+    val label: String,
+    /** Plural para o resumo da rota ("3 radares"). */
+    val plural: String,
+    /** Tempo médio perdido ao passar, em segundos (carro). */
+    val delay: Double,
+    /** Distância em que o aviso falado começa (m); 0 = não fala. */
+    val warnAt: Double,
+) {
+    RADAR(1, "Radar", "radares", 0.0, 400.0),
+    LOMBADA(2, "Lombada", "lombadas", 4.0, 150.0),
+    SEMAFORO(3, "Semáforo", "semáforos", 15.0, 0.0),
+    PASSAGEM_NIVEL(4, "Passagem de trem", "passagens de trem", 6.0, 300.0),
+    PEDAGIO(5, "Pedágio", "pedágios", 30.0, 1000.0),
+    PORTEIRA(6, "Porteira", "porteiras", 40.0, 300.0),
+    MATA_BURRO(7, "Mata-burro", "mata-burros", 2.0, 150.0),
+    VAU(8, "Travessia de rio", "travessias de rio", 30.0, 500.0),
+    ;
+
+    companion object {
+        private val byCode = entries.associateBy { it.code }
+        fun of(code: Int) = byCode[code]
+    }
+}
+
+/** Atributos extras de uma via do mapa (versão 2 do arquivo). */
+data class WayExtra(
+    /** Limite de velocidade em km/h (0 = desconhecido). */
+    val maxspeed: Int = 0,
+    /** Número da estrada (BR-262, MG-111). */
+    val ref: String? = null,
+    /** Placa de direção (destination / destination:ref), "ref|destino". */
+    val destination: String? = null,
+    /** Faixas (turn:lanes) no sentido da via e no contrário. */
+    val lanesForward: String? = null,
+    val lanesBackward: String? = null,
+    /** Altura máxima em decímetros (0 = sem limite). */
+    val maxHeightDm: Int = 0,
+    /** Peso máximo em décimos de tonelada (0 = sem limite). */
+    val maxWeightDt: Int = 0,
+    /** Trilha ou rota turística da qual a via faz parte (Estrada Real...). */
+    val trail: String? = null,
+) {
+    companion object { val NONE = WayExtra() }
 }
 
 enum class Vehicle(val label: String) {

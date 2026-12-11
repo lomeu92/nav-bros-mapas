@@ -67,4 +67,33 @@ class SegmentIndex(private val cellDegrees: Double = 0.002) {
         }
         return best
     }
+
+    /**
+     * Trecho mais próximo que vai no rumo [bearing] (em qualquer dos dois
+     * sentidos, com folga de [tolerance] graus): a via em que o carro está.
+     */
+    fun nearestAligned(lat: Double, lon: Double, maxDistance: Double, bearing: Double, tolerance: Double = 35.0): Hit? {
+        val metersPerCellY = cellDegrees * 111_320.0
+        val metersPerCellX = metersPerCellY * cos(Math.toRadians(lat))
+        val rx = (maxDistance / metersPerCellX).toInt() + 1
+        val ry = (maxDistance / metersPerCellY).toInt() + 1
+        val cx = cellX(lon)
+        val cy = cellY(lat)
+        var best: Hit? = null
+        var bestD = maxDistance
+        for (x in cx - rx..cx + rx) for (y in cy - ry..cy + ry) {
+            val list = cells[key(x, y)] ?: continue
+            for (k in 0 until list.size) {
+                val s = list[k]
+                val p = Geo.projectOnSegment(lat, lon, aLat[s], aLon[s], bLat[s], bLon[s])
+                if (p.distance > bestD) continue
+                val b = Geo.bearing(aLat[s], aLon[s], bLat[s], bLon[s])
+                val diff = kotlin.math.abs(Geo.turnAngle(bearing, b))
+                if (diff > tolerance && 180 - diff > tolerance) continue
+                bestD = p.distance
+                best = Hit(s, nodeA[s], nodeB[s], edgeCode[s], p)
+            }
+        }
+        return best
+    }
 }

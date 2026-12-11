@@ -13,6 +13,16 @@ class EdgeInfo(
     val againstOneway: Boolean,
     /** Aviso definido pelo usuário para o caminho gravado. */
     val alert: String? = null,
+    /** Limite de velocidade (km/h; 0 = desconhecido). */
+    val maxspeed: Int = 0,
+    val ref: String? = null,
+    /** Placa de direção, "ref|destino" (só no sentido da via). */
+    val destination: String? = null,
+    /** Faixas no sentido em que a aresta é percorrida (turn:lanes). */
+    val lanes: String? = null,
+    val maxHeightDm: Int = 0,
+    val maxWeightDt: Int = 0,
+    val trail: String? = null,
 )
 
 /** Ponto de uma via mais próximo de uma coordenada. */
@@ -51,13 +61,40 @@ class RoutingNetwork(val base: BaseGraph) {
     private var userIndex = SegmentIndex()
 
     /**
+     * Cópia só de leitura do índice dos caminhos gravados, trocada de uma vez no
+     * fim de [setUserRoads]: o GPS consulta pela tela principal enquanto a camada
+     * é refeita (ou uma rota é calculada) em outra linha de execução.
+     */
+    private class UserLookup(val index: SegmentIndex, val ids: Array<String?>)
+    @Volatile private var userLookup = UserLookup(SegmentIndex(), emptyArray())
+
+    /**
      * Arestas que já foram divididas por [splitAt]. O índice não sabe disso, então
      * a localização passa a usar os pedaços (em [pieceCodes]) no lugar delas.
      */
     private val supersededEdges = HashSet<Int>()
     private val supersededLog = IntList()
     private val pieceCodes = IntList()
-    private val wayCostCache = HashMap<Pair<Vehicle, SurfacePreference>, DoubleArray>()
+    private val wayCostCache = HashMap<String, DoubleArray>()
+    private val wayPenaltyCache = HashMap<String, DoubleArray>()
+
+    /** Ponto que mais atrasa em cada nó do mapa base (código de [RoadFeature]; 0 = nenhum). */
+    private val nodeFeature: ByteArray? = if (base.featureCount == 0) null else ByteArray(base.nodeCount).also { a ->
+        for (i in 0 until base.featureCount) {
+            val n = base.featNode[i]
+            val k = base.featureKind(i)
+            val old = RoadFeature.of(a[n].toInt())
+            if (old == null || k.delay > old.delay) a[n] = k.code.toByte()
+        }
+    }
+
+    /** Tempo perdido ao chegar ao nó [n] (semáforo, porteira, lombada...). */
+    fun nodeDelay(n: Int, profile: Profile): Double {
+        val nf = nodeFeature ?: return 0.0
+        if (n >= base.nodeCount) return 0.0
+        val k = nf[n].toInt()
+        return if (k == 0) 0.0 else profile.delay(RoadFeature.of(k)!!)
+    }
 
     var userRoads: List<UserRoad> = emptyList()
         private set
@@ -104,9 +141,12 @@ class RoutingNetwork(val base: BaseGraph) {
 
     fun edgeInfo(code: Int): EdgeInfo {
         if (code < 0) return overlayInfo[-code - 1]
+        val w = base.edgeWay[code]
         return EdgeInfo(
             base.roadClass(code), base.surface(code), base.flags(code), Vehicle.ALL_MASK,
-            base.name(code), null, base.edgeAgainstOneway[code],
+            base.name(code), null, base.edgeAgainstOneway[code], null,
+            base.maxspeed(code), base.ref(code), base.destination(code), base.lanes(code),
+            base.wayMaxHeight[w].toInt() and 0xFF, base.wayMaxWeight[w].toInt() and 0xFF, base.trail(code),
         )
     }
 
@@ -114,24 +154,30 @@ class RoutingNetwork(val base: BaseGraph) {
     fun cost(code: Int, length: Double, profile: Profile): Double {
         if (code >= 0) {
             if (base.edgeAgainstOneway[code] && profile.vehicle != Vehicle.A_PE) return Double.POSITIVE_INFINITY
-            val factor = wayCosts(profile)[base.edgeWay[code]]
-            return if (profile.preference == SurfacePreference.MAIS_CURTO && factor.isFinite()) length else length * factor
+            val w = base.edgeWay[code]
+            val factor = wayCosts(profile)[w]
+            val c = if (profile.preference == SurfacePreference.MAIS_CURTO && factor.isFinite()) length else length * factor
+            return c + wayPenalties(profile)[w]
         }
         val info = overlayInfo[-code - 1]
         if (info.againstOneway && profile.vehicle != Vehicle.A_PE) return Double.POSITIVE_INFINITY
-        return profile.cost(length, info.roadClass, info.surface, info.flags, info.vehicleMask)
+        return profile.cost(length, info.roadClass, info.surface, info.flags, info.vehicleMask, info.maxspeed) + profile.penalty(info.flags)
     }
+
+    private fun wayPenalties(profile: Profile): DoubleArray =
+        wayPenaltyCache.getOrPut(profile.key) { DoubleArray(base.wayClass.size) { w -> profile.penalty(base.wayFlags[w].toInt() and 0xFF) } }
 
     /** Custo por metro de cada via do mapa base, calculado uma vez por perfil. */
     private fun wayCosts(profile: Profile): DoubleArray =
-        wayCostCache.getOrPut(profile.vehicle to profile.preference) {
+        wayCostCache.getOrPut(profile.key) {
             DoubleArray(base.wayClass.size) { w ->
                 profile.cost(
                     1.0,
                     RoadClass.entries[base.wayClass[w].toInt()],
                     Surface.entries[base.waySurface[w].toInt()],
-                    base.wayFlags[w].toInt(),
+                    base.wayFlags[w].toInt() and 0xFF,
                     Vehicle.ALL_MASK,
+                    base.wayMaxspeed[w].toInt() and 0xFF,
                 )
             }
         }
@@ -215,16 +261,23 @@ class RoutingNetwork(val base: BaseGraph) {
         return NO_EDGE
     }
 
-    /** Distância até a via mais próxima do mapa base (ou null se passar de [maxDistance]). */
+    /** Via do mapa base em que um veículo no rumo [bearing] provavelmente está (ou null). */
+    fun baseRoadAt(lat: Double, lon: Double, bearing: Double, maxDistance: Double = 25.0): EdgeInfo? {
+        val hit = baseIndex.nearestAligned(lat, lon, maxDistance, bearing) ?: return null
+        return edgeInfo(hit.edgeCode)
+    }
+
+        /** Distância até a via mais próxima do mapa base (ou null se passar de [maxDistance]). */
     fun distanceToBaseRoad(lat: Double, lon: Double, maxDistance: Double): Double? =
         baseIndex.nearest(lat, lon, maxDistance)?.projection?.distance
 
     /** Caminho gravado mais próximo, dentro de [maxDistance] metros (ignorando [excludeId]). */
     fun nearestUserRoad(lat: Double, lon: Double, maxDistance: Double, excludeId: String? = null): String? {
-        val hit = userIndex.nearest(lat, lon, maxDistance) { code ->
-            excludeId == null || overlayInfo[-code - 1].userRoadId != excludeId
+        val look = userLookup
+        val hit = look.index.nearest(lat, lon, maxDistance) { code ->
+            excludeId == null || look.ids.getOrNull(-code - 1) != excludeId
         } ?: return null
-        return overlayInfo[-hit.edgeCode - 1].userRoadId
+        return look.ids.getOrNull(-hit.edgeCode - 1)
     }
 
     // ------------------------------------------------------- camada sobreposta
@@ -284,6 +337,7 @@ class RoutingNetwork(val base: BaseGraph) {
         userIndex = SegmentIndex()
         for (r in roads) addUserRoad(r)
         userRoads = roads.toList()
+        userLookup = UserLookup(userIndex, Array(overlayInfo.size) { overlayInfo[it].userRoadId })
         lastOverlayBuildMs = (System.nanoTime() - t0) / 1e6
     }
 

@@ -15,6 +15,9 @@ enum class Maneuver(val arrow: String) {
     CURVA_FECHADA("⚠"),
     AVISO_TERRA("⚠"),
     AVISO_CAMINHO_GRAVADO("⚠"),
+    AVISO_4X4("⚠"),
+    AVISO_LIMITE("⚠"),
+    AVISO_TRILHA("⚑"),
     FIM_DA_ESTRADA("⚑"),
     PARADA("⚑"),
     CHEGADA("⚑"),
@@ -32,6 +35,8 @@ class Instruction(
     /** Aviso antecipado (trecho de terra, caminho gravado, fim da estrada). */
     val isWarning: Boolean = false,
     val stopNumber: Int = 0,
+    /** Faixas da via antes da manobra (turn:lanes), quando o mapa tem. */
+    val lanes: String? = null,
 )
 
 /**
@@ -47,11 +52,12 @@ object InstructionBuilder {
         val cum = route.cumulative
         val out = ArrayList<Instruction>()
         if (edges.isEmpty()) return out
+        val motor = route.profile.vehicle != Vehicle.A_PE
 
         out += Instruction(Maneuver.PARTIDA, "Siga ${onRoad(edges[0])}", 0.0, 0, critical = false)
         val stopAt = HashMap<Int, Int>()
         route.stopPointIndex.forEachIndexed { k, idx -> stopAt[idx] = k + 1 }
-        warnings(out, edges[0], null, 0, 0.0)
+        warnings(out, edges[0], null, 0, 0.0, motor)
 
         for (i in 1 until pts.size - 1) {
             val inEdge = edges[i - 1]
@@ -73,18 +79,24 @@ object InstructionBuilder {
                 junction && changesRoad && outEdge.name != null -> Maneuver.SIGA
                 else -> null
             }
-            if (maneuver != null) {
-                val text = when (maneuver) {
-                    Maneuver.SIGA -> "Continue ${onRoad(outEdge)}"
-                    Maneuver.RETORNO -> "Faça o retorno"
-                    else -> "${verb(maneuver)} ${onRoad(outEdge)}"
+            val sign = if (changesRoad) signText(outEdge) else null
+            val m2 = maneuver ?: if (junction && sign != null) Maneuver.SIGA else null
+            if (m2 != null) {
+                val text = when {
+                    // Placa de saída: "Mantenha-se à direita para BR-262 sentido Vitória".
+                    sign != null && m2 != Maneuver.RETORNO -> "${if (m2 == Maneuver.SIGA) "Siga" else verb(m2)} $sign"
+                    m2 == Maneuver.SIGA -> "Continue ${onRoad(outEdge)}"
+                    m2 == Maneuver.RETORNO -> "Faça o retorno"
+                    // A rua faz a curva no cruzamento: deixa claro que é a mesma rua.
+                    !changesRoad && outEdge.name != null -> "${verb(m2)} para continuar ${onRoad(outEdge)}"
+                    else -> "${verb(m2)} ${onRoad(outEdge)}"
                 }
-                out += Instruction(maneuver, text, cum[i], i, critical = maneuver.isSharp())
+                out += Instruction(m2, text, cum[i], i, critical = m2.isSharp(), lanes = inEdge.lanes)
             } else if (!junction && a >= 110) {
                 val side = if (angle > 0) "à direita" else "à esquerda"
                 out += Instruction(Maneuver.CURVA_FECHADA, "Curva fechada $side", cum[i], i, critical = true, isWarning = true)
             }
-            warnings(out, outEdge, inEdge, i, cum[i])
+            warnings(out, outEdge, inEdge, i, cum[i], motor)
         }
 
         val last = pts.size - 1
@@ -99,8 +111,35 @@ object InstructionBuilder {
         return merge(out)
     }
 
+    /** "para BR-262 sentido Vitória", a partir da placa (destination) da via. */
+    fun signText(e: RouteEdge): String? {
+        val d = e.destination ?: return null
+        val ref = d.substringBefore('|').trim().replace(";", " / ")
+        val to = d.substringAfter('|', "").trim()
+        return when {
+            ref.isNotEmpty() && to.isNotEmpty() -> "para $ref sentido $to"
+            ref.isNotEmpty() -> "para $ref"
+            to.isNotEmpty() -> "sentido $to"
+            else -> null
+        }
+    }
+
     /** Avisos de terra e de caminho gravado ao entrar em [edge]. */
-    private fun warnings(out: MutableList<Instruction>, edge: RouteEdge, prev: RouteEdge?, i: Int, at: Double) {
+    private fun warnings(out: MutableList<Instruction>, edge: RouteEdge, prev: RouteEdge?, i: Int, at: Double, motor: Boolean) {
+        if (edge.only4x4 && prev?.only4x4 != true) {
+            out += Instruction(Maneuver.AVISO_4X4, "Trecho só para 4x4", at, i, critical = true, isWarning = true)
+        }
+        if ((edge.maxHeightDm in 1..29 || edge.maxWeightDt in 1..59) && motor &&
+            (prev == null || prev.maxHeightDm != edge.maxHeightDm || prev.maxWeightDt != edge.maxWeightDt)
+        ) {
+            val parts = ArrayList<String>()
+            if (edge.maxHeightDm in 1..29) parts += "altura máxima ${tenths(edge.maxHeightDm)} metros"
+            if (edge.maxWeightDt in 1..59) parts += "peso máximo ${tenths(edge.maxWeightDt)} toneladas"
+            out += Instruction(Maneuver.AVISO_LIMITE, "Atenção: " + parts.joinToString(" e "), at, i, critical = true, isWarning = true)
+        }
+        if (edge.trail != null && prev?.trail != edge.trail) {
+            out += Instruction(Maneuver.AVISO_TRILHA, "Você está na ${edge.trail}", at, i, critical = false, isWarning = true)
+        }
         if (edge.userRoadId != null && prev?.userRoadId != edge.userRoadId) {
             val label = edge.name?.let { "\"$it\"" } ?: "gravado por você"
             val text = if (edge.alert != null) "Caminho $label: ${edge.alert}" else "Caminho $label"
@@ -124,6 +163,8 @@ object InstructionBuilder {
         return out.sortedBy { it.distance }
     }
 
+    private fun tenths(v: Int) = if (v % 10 == 0) "${v / 10}" else "${v / 10},${v % 10}"
+
     private fun Maneuver.isSharp() =
         this == Maneuver.ACENTUADA_DIREITA || this == Maneuver.ACENTUADA_ESQUERDA || this == Maneuver.RETORNO
 
@@ -141,7 +182,10 @@ object InstructionBuilder {
 
     /** "na Rua X", "na estrada de terra", "no caminho gravado"… */
     fun onRoad(e: RouteEdge): String {
-        e.name?.let { return "na $it" }
+        e.name?.let { n ->
+            val ref = e.ref
+            return if (ref != null && ref != n && !n.contains(ref)) "na $n ($ref)" else "na $n"
+        }
         val label = if (e.roadClass != RoadClass.USER && e.isDirt && e.roadClass.ordinal <= RoadClass.SERVICE.ordinal) {
             "estrada de terra"
         } else {
@@ -186,5 +230,38 @@ object Format {
     fun duration(seconds: Double): String {
         val min = Math.round(seconds / 60.0)
         return if (min >= 60) "${min / 60} h ${String.format("%02d", min % 60)} min" else "$min min"
+    }
+}
+
+/** Uma faixa da via: para onde ela vai e se serve para a manobra. */
+class Lane(val directions: List<String>, val active: Boolean)
+
+/** Faixas (turn:lanes do OSM) com as que servem para a manobra destacadas. */
+object Lanes {
+    private fun accepted(m: Maneuver): List<Set<String>> = when (m) {
+        Maneuver.DIREITA -> listOf(setOf("right"), setOf("slight_right", "sharp_right"))
+        Maneuver.ACENTUADA_DIREITA -> listOf(setOf("sharp_right", "right"))
+        Maneuver.LEVE_DIREITA -> listOf(setOf("slight_right", "merge_to_right"), setOf("right"), setOf("through"))
+        Maneuver.ESQUERDA -> listOf(setOf("left"), setOf("slight_left", "sharp_left"))
+        Maneuver.ACENTUADA_ESQUERDA -> listOf(setOf("sharp_left", "left"))
+        Maneuver.LEVE_ESQUERDA -> listOf(setOf("slight_left", "merge_to_left"), setOf("left"), setOf("through"))
+        Maneuver.RETORNO -> listOf(setOf("reverse"), setOf("left"))
+        Maneuver.SIGA -> listOf(setOf("through", "none", ""))
+        else -> emptyList()
+    }
+
+    /** null quando não ajuda (sem faixas, uma só, ou todas servem). */
+    fun guide(raw: String?, m: Maneuver): List<Lane>? {
+        if (raw.isNullOrBlank()) return null
+        val lanes = raw.split('|').map { l -> l.split(';').map { it.trim().ifEmpty { "none" } } }
+        if (lanes.size < 2) return null
+        for (set in accepted(m)) {
+            val act = lanes.map { l -> l.any { it in set || (it == "none" && "through" in set) } }
+            if (act.any { it }) {
+                if (act.all { it }) return null
+                return lanes.mapIndexed { i, l -> Lane(l, act[i]) }
+            }
+        }
+        return null
     }
 }
