@@ -56,39 +56,58 @@ jobs:
       - name: Gerar o relevo
         run: mapas/relevo.sh saida/indice.txt saida
 
-      - name: Publicar na release "sudeste"
+      # Cada release do GitHub aceita no máximo 1000 arquivos: estradas e relevo
+      # ficam na "sudeste" (2 × 387) e os lugares na "sudeste-lugares".
+      - name: Publicar nas releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release view sudeste >/dev/null 2>&1 || gh release create sudeste \
-            --title "Mapa do Sudeste" \
-            --notes "Quadrados do mapa offline do nav-bros. Dados © colaboradores do OpenStreetMap (ODbL)."
-          # Quadrados primeiro e o índice por último: o app nunca vê índice apontando para arquivo inexistente.
+          garantir() {
+            gh release view "$1" >/dev/null 2>&1 || gh release create "$1" --title "$2" \
+              --notes "Arquivos do mapa offline do nav-bros. Dados © colaboradores do OpenStreetMap (ODbL)."
+          }
           # Um arquivo por vez, com pausa: envios em paralelo esbarram no limite secundário do GitHub.
           enviar() {
             for t in 1 2 3 4 5 6 7 8; do
-              gh release upload sudeste "$1" --clobber && return 0
+              gh release upload "$1" "$2" --clobber && return 0
               echo "falhou ($t), esperando $((t * 30)) s"; sleep $((t * 30))
             done
             return 1
           }
           # Impressão digital (sha256) do que já está publicado: arquivo igual não é reenviado.
-          ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/sudeste" --jq '.id')
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$ID/assets?per_page=100" \
-            --jq '.[] | "\((.digest // "") | sub("^sha256:"; "")) \(.name)"' > publicados.txt || : > publicados.txt
-          echo "$(wc -l < publicados.txt) arquivos já publicados"
-          n=0; pulados=0
-          for f in saida/*.navg saida/r_*.jpg saida/l_*.txt.gz; do
-            if grep -qxF "$(sha256sum "$f" | cut -d' ' -f1) $(basename "$f")" publicados.txt; then
-              pulados=$((pulados + 1)); continue
-            fi
-            enviar "$f"; n=$((n + 1)); sleep 2
-            if [ $((n % 50)) -eq 0 ]; then echo "$n enviados"; fi
+          publicados() {
+            ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$1" --jq '.id')
+            gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$ID/assets?per_page=100" \
+              --jq '.[] | "\((.digest // "") | sub("^sha256:"; "")) \(.name)"' > "publicados-$1.txt" || : > "publicados-$1.txt"
+            echo "$1: $(wc -l < "publicados-$1.txt") arquivos já publicados"
+          }
+          # publicar <release> <arquivos...>: envia só o que mudou.
+          publicar() {
+            rel="$1"; shift
+            n=0; pulados=0
+            for f in "$@"; do
+              if grep -qxF "$(sha256sum "$f" | cut -d' ' -f1) $(basename "$f")" "publicados-$rel.txt"; then
+                pulados=$((pulados + 1)); continue
+              fi
+              enviar "$rel" "$f"; n=$((n + 1)); sleep 2
+              if [ $((n % 50)) -eq 0 ]; then echo "$n enviados"; fi
+            done
+            echo "$rel: $n enviados, $pulados iguais aos publicados"
+          }
+          garantir sudeste "Mapa do Sudeste"
+          garantir sudeste-lugares "Lugares do Sudeste"
+          # Lugares que ficaram na release principal numa tentativa anterior: liberam espaço.
+          gh release view sudeste --json assets --jq '.assets[].name' | grep '^l_' | while read -r a; do
+            gh release delete-asset sudeste "$a" -y && sleep 1
           done
-          echo "$n enviados, $pulados iguais aos publicados"
-          enviar saida/relevo.txt
-          enviar saida/lugares.txt
-          enviar saida/indice.txt
+          publicados sudeste
+          publicados sudeste-lugares
+          # Arquivos primeiro e os índices por último: o app nunca vê índice apontando para arquivo inexistente.
+          publicar sudeste saida/*.navg saida/r_*.jpg
+          publicar sudeste-lugares saida/l_*.txt.gz
+          enviar sudeste-lugares saida/lugares.txt
+          enviar sudeste saida/relevo.txt
+          enviar sudeste saida/indice.txt
           echo "Publicados: $(wc -l < saida/indice.txt) quadrados, $(du -sh saida | cut -f1)" >> "$GITHUB_STEP_SUMMARY"
 
       # O GitHub desliga a execução mensal de repositórios sem nenhuma alteração
