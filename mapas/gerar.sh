@@ -3,7 +3,8 @@
 # (ex.: o extrato do Sudeste da Geofabrik). Resultado: pasta de saída com
 # um .navg por quadrado e o indice.txt que o app lê, mais os lugares (cidades,
 # bairros, comércio, endereços) em l_<quadrado>.txt.gz com o índice lugares.txt
-# e as áreas (água, parques, rios, municípios) em a_<quadrado>.bin.gz com o
+# e as áreas (água, parques, rios, municípios, praças, escolas, matas, prédios
+# importantes...) em a_<quadrado>.bin.gz com o
 # índice areas.txt.
 #
 # Uso: mapas/gerar.sh <entrada.osm.pbf> <saida> [passo]
@@ -31,6 +32,10 @@ osmium tags-filter "$IN" nw/place nw/amenity nw/shop nw/tourism nw/healthcare nw
 echo "== filtrando áreas"
 osmium tags-filter "$IN" nwr/natural=water nwr/waterway=riverbank nwr/landuse=reservoir w/waterway=river,canal \
   nwr/boundary=protected_area,national_park nwr/leisure=nature_reserve r/boundary=administrative \
+  nwr/leisure=park,garden,playground,common,village_green,dog_park,pitch,stadium,sports_centre,track \
+  nwr/landuse=village_green,recreation_ground,cemetery,residential,commercial,retail,industrial,forest \
+  nwr/amenity=school,university,college,kindergarten,hospital,grave_yard nwr/place=square nwr/natural=wood \
+  wr/building \
   -o "$WORK/areas.osm.pbf" --overwrite
 if [ "${APAGAR_ENTRADA:-0}" = "1" ]; then rm -f "$IN"; fi
 ls -lh "$WORK/estradas.osm.pbf"

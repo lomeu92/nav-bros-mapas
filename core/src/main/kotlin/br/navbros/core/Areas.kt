@@ -20,6 +20,21 @@ enum class AreaKind(val code: Int, val isLine: Boolean = false) {
     RIO(3, isLine = true),
     /** Município (só a divisa; serve para "você entrou em..."). */
     MUNICIPIO(4),
+    // Desde a geração de 12/2026 (apps antigos pulam códigos que não conhecem).
+    /** Praça, jardim, parquinho, parque urbano. */
+    PRACA(5),
+    /** Campo de futebol, quadra, estádio, pista. */
+    ESPORTE(6),
+    /** Terreno de escola, faculdade, creche ou hospital. */
+    INSTITUICAO(7),
+    /** Cemitério. */
+    CEMITERIO(8),
+    /** Bairro residencial, comércio ou indústria (o miolo das cidades). */
+    URBANO(9),
+    /** Mata, floresta, eucalipto. */
+    MATA(10),
+    /** Prédio importante: igreja, prefeitura, escola, hospital, estação, mercado com nome. */
+    EDIFICIO(11),
     ;
 
     companion object {

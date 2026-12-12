@@ -89,7 +89,11 @@ fun splitAreas(output: File, step: Double) {
         val name = tags["name"] ?: ""
         val osmType = tags["@type"] ?: "way"
         val id = (tags["@id"]?.toDoubleOrNull()?.toLong() ?: 0L) * 2 + if (osmType == "relation") 1 else 0
-        val tol = when (kind) { AreaKind.AGUA -> 8.0; AreaKind.RIO -> 10.0; AreaKind.PARQUE -> 25.0; AreaKind.MUNICIPIO -> 30.0 }
+        val tol = when (kind) {
+            AreaKind.AGUA -> 8.0; AreaKind.RIO -> 10.0; AreaKind.PARQUE -> 25.0; AreaKind.MUNICIPIO -> 30.0
+            AreaKind.PRACA, AreaKind.ESPORTE, AreaKind.INSTITUICAO, AreaKind.CEMITERIO -> 2.0
+            AreaKind.URBANO -> 8.0; AreaKind.MATA -> 15.0; AreaKind.EDIFICIO -> 1.0
+        }
         val rings = ArrayList<IntArray>()
         @Suppress("UNCHECKED_CAST")
         val coords = geom["coordinates"] as? List<Any?> ?: return@forEachLine
@@ -113,7 +117,16 @@ fun splitAreas(output: File, step: Double) {
         val shape = MapShape(kind, id, name, rings)
         if (!kind.isLine) {
             val area = Areas.areaM2(rings[0])
-            val min = when (kind) { AreaKind.AGUA -> if (name.isNotEmpty()) 2_000.0 else 8_000.0; AreaKind.PARQUE -> 200_000.0; else -> 0.0 }
+            val min = when (kind) {
+                AreaKind.AGUA -> if (name.isNotEmpty()) 2_000.0 else 8_000.0
+                AreaKind.PARQUE -> 200_000.0
+                AreaKind.PRACA, AreaKind.ESPORTE, AreaKind.INSTITUICAO, AreaKind.CEMITERIO -> 150.0
+                AreaKind.URBANO -> 3_000.0
+                // Mata pequena só pesaria o arquivo (o Sudeste tem muita).
+                AreaKind.MATA -> 30_000.0
+                AreaKind.EDIFICIO -> 40.0
+                else -> 0.0
+            }
             if (area < min) return@forEachLine
         }
         count[kind.ordinal]++
@@ -151,9 +164,31 @@ private fun areaKind(t: Map<String, String>, type: String?): AreaKind? {
         polygon && (t["natural"] == "water" || t["waterway"] == "riverbank" || t["landuse"] == "reservoir" || t["water"] != null) -> AreaKind.AGUA
         polygon && (t["boundary"] == "protected_area" || t["boundary"] == "national_park" || t["leisure"] == "nature_reserve") -> AreaKind.PARQUE
         line && t["waterway"] in setOf("river", "canal") -> AreaKind.RIO
+        !polygon -> null
+        // Prédios: só os que se reconhecem na rua (casas comuns pesariam demais o arquivo).
+        t["building"] != null && t["building"] != "no" -> if (notableBuilding(t)) AreaKind.EDIFICIO else null
+        t["leisure"] in PRACA_TAGS || t["landuse"] in setOf("village_green", "recreation_ground") || t["place"] == "square" -> AreaKind.PRACA
+        t["leisure"] in setOf("pitch", "stadium", "sports_centre", "track") -> AreaKind.ESPORTE
+        t["amenity"] in setOf("school", "university", "college", "kindergarten", "hospital") -> AreaKind.INSTITUICAO
+        t["landuse"] == "cemetery" || t["amenity"] == "grave_yard" -> AreaKind.CEMITERIO
+        t["landuse"] in setOf("residential", "commercial", "retail", "industrial") -> AreaKind.URBANO
+        t["natural"] == "wood" || t["landuse"] == "forest" -> AreaKind.MATA
         else -> null
     }
 }
+
+private val PRACA_TAGS = setOf("park", "garden", "playground", "common", "village_green", "dog_park")
+
+private val NOTABLE_BUILDINGS = setOf(
+    "church", "cathedral", "chapel", "mosque", "temple", "synagogue", "religious", "school", "university", "college",
+    "kindergarten", "hospital", "public", "civic", "government", "townhall", "train_station", "transportation",
+    "stadium", "sports_hall", "fire_station", "supermarket",
+)
+
+/** Prédio que vale aparecer: tipo público ou com nome/uso (igreja, prefeitura, mercado...). */
+internal fun notableBuilding(t: Map<String, String>): Boolean =
+    t["building"] in NOTABLE_BUILDINGS || t["name"] != null || t["amenity"] != null || t["shop"] != null ||
+        t["office"] == "government" || t["tourism"] != null || t["historic"] != null
 
 /** Leitor de JSON mínimo (objetos, listas, textos, números, true/false/null). */
 private class Json(private val s: String) {
