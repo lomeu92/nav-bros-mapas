@@ -1,4 +1,5 @@
-# Gera o mapa offline do nav-bros a partir do OpenStreetMap e publica nas
+# Gera o mapa offline do nav-bros a partir do OpenStreetMap (ruas, cidades, natureza) e da
+# Overture Maps (comércio e serviços) e publica nas
 # releases de onde o app baixa:
 #   sudeste-2        quadrados das estradas no formato 2 (radares, limites...) e indice.txt
 #   sudeste          relevo (r_*.jpg, relevo.txt) e os quadrados antigos (formato 1, congelados
@@ -13,6 +14,7 @@ on:
     paths: ["core/**", "tools/**", "mapas/**", ".github/workflows/mapas.yml"]
   schedule:
     - cron: "23 5 1 * *" # todo dia 1º do mês, para pegar as correções do OSM
+    - cron: "23 5 25 * *" # e dia 25, depois da release mensal da Overture (sai por volta do dia 20)
 
 permissions:
   contents: write
@@ -55,6 +57,20 @@ jobs:
           JAVA_OPTS: -Xmx6g
           APAGAR_ENTRADA: "1"
         run: mapas/gerar.sh sudeste.osm.pbf saida
+
+      # Comércio e serviços da Overture Maps (fonte principal; o OpenStreetMap completa).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lugares da Overture
+        env:
+          JAVA_OPTS: -Xmx6g
+        run: |
+          pip install --quiet pyarrow
+          python3 mapas/overture.py overture.tsv.gz
+          tools/build/install/tools/bin/tools overture saida overture.tsv.gz
+          rm -f overture.tsv.gz
 
       # Relevo sombreado de cada quadrado (altitude Copernicus GLO-30, aberta na AWS).
       - name: Gerar o relevo

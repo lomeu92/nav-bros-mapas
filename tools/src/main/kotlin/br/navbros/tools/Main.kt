@@ -29,6 +29,7 @@ fun main(args: Array<String>) {
         "trilhas" -> if (args.size == 2) trails(File(args[1])) else usage()
         "areas" -> if (args.size == 3) splitAreas(File(args[1]), args[2].toDouble()) else usage()
         "lugares" -> if (args.size == 3) splitPlaces(File(args[1]), args[2].toDouble()) else usage()
+        "overture" -> if (args.size == 3) mergeOverture(File(args[1]), File(args[2])) else usage()
         "quadrado" -> if (args.size == 6) importTile(args[1], File(args[2]), args[3].toDouble(), args[4].toDouble(), args[5].toDouble()) else usage()
         "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
         "medir" -> if (args.size >= 2) benchmark(File(args[1]), args.getOrNull(2)?.toInt() ?: 200) else usage()
@@ -49,6 +50,8 @@ private fun usage() {
                                                  parques, rios e municípios de cada quadrado em a_<quadrado>.bin.gz
           lugares <saida> <passo>                Lê do stdin pontos e áreas com coordenadas e grava os lugares
                                                  (cidades, bairros, comércio) de cada quadrado em l_<quadrado>.txt.gz
+          overture <saida> <overture.tsv.gz>    Junta aos l_<quadrado>.txt.gz já gerados os lugares da Overture
+                                                 (mapas/overture.py): ela vira a fonte principal do comércio
           quadrado <entrada.osm|-> <saida> <sul> <oeste> <passo>   Converte um quadrado (- = ler do stdin) e acrescenta ao indice.txt
           pasta <entrada> <saida> <passo>        Converte cada quadrado <sul>_<oeste>.osm da pasta e acrescenta ao indice.txt
           medir <mapa.navg> [rotas]             Mede o tempo das rotas e da camada de caminhos gravados
@@ -172,6 +175,47 @@ fun splitPlaces(output: File, step: Double) {
     File(output, "lugares.txt").writeText(index.toString())
     println("== ${count.sum()} lugares em ${tiles.size} quadrados: " +
         br.navbros.core.PlaceKind.entries.filter { count[it.ordinal] > 0 }.joinToString { "${it.label} ${count[it.ordinal]}" })
+}
+
+/**
+ * Lugares da Overture como fonte principal do comércio e dos serviços: junta a cada
+ * l_<quadrado>.txt.gz (já gerado do OpenStreetMap) os lugares da Overture daquele
+ * quadrado e refaz o lugares.txt. Quadrados sem arquivo (fora do mapa) ficam de fora.
+ */
+fun mergeOverture(output: File, tsv: File) {
+    val index = File(output, "lugares.txt").readLines().filter { it.isNotBlank() }
+    val step = index.first().split(';')[0].split(',').map { it.toDouble() }.let { it[2] - it[0] }
+    val byTile = HashMap<String, ArrayList<br.navbros.core.Place>>()
+    val known = index.map { it.split(';')[1] }.toSet()
+    var read = 0; var outside = 0
+    java.util.zip.GZIPInputStream(FileInputStream(tsv)).bufferedReader().useLines { lines ->
+        for (line in lines) {
+            val p = br.navbros.core.LugaresOverture.parse(line) ?: continue
+            read++
+            val s = Math.floor(p.lat / step) * step
+            val w = Math.floor(p.lon / step) * step
+            val name = "l_${round6(s)}_${round6(w)}.txt.gz"
+            if (name !in known) { outside++; continue }
+            byTile.getOrPut(name) { ArrayList() }.add(p)
+        }
+    }
+    var total = 0; var kept = 0; var same = 0; var dropped = 0
+    val count = IntArray(br.navbros.core.PlaceKind.entries.size)
+    val out = StringBuilder()
+    for (line in index) {
+        val p = line.split(';')
+        val f = File(output, p[1])
+        val osm = FileInputStream(f).use { br.navbros.core.Places.read(it) }
+        val m = br.navbros.core.LugaresOverture.merge(osm, byTile[p[1]].orEmpty())
+        FileOutputStream(f).use { br.navbros.core.Places.write(m.places, it) }
+        total += m.fromOverture; kept += m.keptOsm; same += m.sameAsOsm; dropped += m.droppedOsm
+        m.places.forEach { count[it.kind.ordinal]++ }
+        out.append(p[0]).append(';').append(p[1]).append(';').append(f.length()).append('\n')
+    }
+    File(output, "lugares.txt").writeText(out.toString())
+    println("== Overture: $read lugares úteis, $total nos quadrados do mapa ($outside fora). OpenStreetMap: " +
+        "$same iguais a um da Overture, $kept só nele (mantidos), $dropped só nele em área bem coberta (fora)")
+    println("== agora: " + br.navbros.core.PlaceKind.entries.filter { count[it.ordinal] > 0 }.joinToString { "${it.label} ${count[it.ordinal]}" })
 }
 
 /** Converte um quadrado (OSM XML de um arquivo, ou do stdin com "-") e registra no indice.txt. */
