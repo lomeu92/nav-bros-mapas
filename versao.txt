@@ -1,0 +1,6 @@
+0.0.42
+NavBros-0.0.42.apk
+Prédios e casas no mapa, a partir do nível do bairro
+Matas, pastos, lavouras e cidades coloridas no fundo do mapa
+Comércio e serviços da Overture Maps: muito mais lugares na busca
+Vias mais finas de longe e chaves novas em Camadas do mapa
