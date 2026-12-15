@@ -155,3 +155,68 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add ATUALIZACAO.md
           git commit -m "Mapa atualizado em $(date -u +%Y-%m-%d)" && git push || echo "nada a registrar"
+
+  # Contornos de prédios e casas da Overture (Google, Microsoft e OpenStreetMap), em
+  # paralelo com o mapa: um p_<quadrado>.bin por quadrado do mapa já publicado.
+  predios:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Compilar o conversor
+        run: ./gradlew --no-daemon :tools:installDist
+
+      - name: Baixar os prédios da Overture
+        run: |
+          pip install --quiet pyarrow shapely numpy
+          python3 mapas/predios.py brutos
+          du -sh brutos
+
+      - name: Converter
+        env:
+          JAVA_OPTS: -Xmx6g
+        run: |
+          curl -fL --retry 5 -o indice.txt "https://github.com/$GITHUB_REPOSITORY/releases/download/sudeste-2/indice.txt"
+          tools/build/install/tools/bin/tools predios brutos predios indice.txt | tail -3
+          rm -rf brutos
+          du -sh predios
+
+      - name: Publicar
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          REL=sudeste-predios
+          gh release view "$REL" >/dev/null 2>&1 || gh release create "$REL" --title "Prédios do Sudeste" \
+            --notes "Contornos de prédios e casas do mapa offline do nav-bros. Dados: Overture Maps Foundation (Google Open Buildings, Microsoft ML Buildings, OpenStreetMap)."
+          enviar() {
+            for t in 1 2 3 4 5 6 7 8; do
+              gh release upload "$REL" "$1" --clobber && return 0
+              echo "falhou ($t), esperando $((t * 30)) s"; sleep $((t * 30))
+            done
+            return 1
+          }
+          ID=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$REL" --jq '.id')
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$ID/assets?per_page=100" \
+            --jq '.[] | "\((.digest // "") | sub("^sha256:"; "")) \(.name)"' > publicados.txt || : > publicados.txt
+          # Quadrados que saíram do mapa: saem da release (máximo de 1000 arquivos).
+          cut -d' ' -f2 publicados.txt | grep '^p_' | while read -r a; do
+            [ -f "predios/$a" ] || { gh release delete-asset "$REL" "$a" -y && sleep 1; }
+          done
+          n=0; pulados=0
+          for f in predios/p_*.bin; do
+            if grep -qxF "$(sha256sum "$f" | cut -d' ' -f1) $(basename "$f")" publicados.txt; then pulados=$((pulados + 1)); continue; fi
+            enviar "$f"; n=$((n + 1)); sleep 2
+          done
+          # O índice por último: o app nunca vê índice apontando para arquivo inexistente.
+          enviar predios/predios.txt
+          echo "$REL: $n enviados, $pulados iguais aos publicados" | tee -a "$GITHUB_STEP_SUMMARY"

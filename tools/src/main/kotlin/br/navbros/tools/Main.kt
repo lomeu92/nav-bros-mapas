@@ -30,6 +30,7 @@ fun main(args: Array<String>) {
         "areas" -> if (args.size == 3) splitAreas(File(args[1]), args[2].toDouble()) else usage()
         "lugares" -> if (args.size == 3) splitPlaces(File(args[1]), args[2].toDouble()) else usage()
         "overture" -> if (args.size == 3) mergeOverture(File(args[1]), File(args[2])) else usage()
+        "predios" -> if (args.size == 4) buildings(File(args[1]), File(args[2]), File(args[3])) else usage()
         "quadrado" -> if (args.size == 6) importTile(args[1], File(args[2]), args[3].toDouble(), args[4].toDouble(), args[5].toDouble()) else usage()
         "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
         "medir" -> if (args.size >= 2) benchmark(File(args[1]), args.getOrNull(2)?.toInt() ?: 200) else usage()
@@ -52,6 +53,8 @@ private fun usage() {
                                                  (cidades, bairros, comércio) de cada quadrado em l_<quadrado>.txt.gz
           overture <saida> <overture.tsv.gz>    Junta aos l_<quadrado>.txt.gz já gerados os lugares da Overture
                                                  (mapas/overture.py): ela vira a fonte principal do comércio
+          predios <brutos> <saida> <indice.txt>  Converte os p_<quadrado>.raw (mapas/predios.py) dos quadrados do
+                                                 mapa em p_<quadrado>.bin e grava o predios.txt
           quadrado <entrada.osm|-> <saida> <sul> <oeste> <passo>   Converte um quadrado (- = ler do stdin) e acrescenta ao indice.txt
           pasta <entrada> <saida> <passo>        Converte cada quadrado <sul>_<oeste>.osm da pasta e acrescenta ao indice.txt
           medir <mapa.navg> [rotas]             Mede o tempo das rotas e da camada de caminhos gravados
@@ -216,6 +219,45 @@ fun mergeOverture(output: File, tsv: File) {
     println("== Overture: $read lugares úteis, $total nos quadrados do mapa ($outside fora). OpenStreetMap: " +
         "$same iguais a um da Overture, $kept só nele (mantidos), $dropped só nele em área bem coberta (fora)")
     println("== agora: " + br.navbros.core.PlaceKind.entries.filter { count[it.ordinal] > 0 }.joinToString { "${it.label} ${count[it.ordinal]}" })
+}
+
+/**
+ * Prédios da Overture no formato do app: um p_<quadrado>.bin por quadrado do mapa
+ * (os do [index], o indice.txt das estradas), com o índice predios.txt
+ * ("sul,oeste,norte,leste;arquivo;bytes;prédios").
+ */
+fun buildings(raw: File, output: File, index: File) {
+    output.mkdirs()
+    val tiles = index.readLines().filter { it.isNotBlank() }.mapNotNull { line ->
+        val p = line.split(';')
+        val a = br.navbros.core.MapArea.decode(p[0]) ?: return@mapNotNull null
+        p[1].removeSuffix(".navg") to a
+    }
+    val out = StringBuilder()
+    var total = 0L
+    for ((key, a) in tiles.sortedBy { it.first }) {
+        val f = File(raw, "p_$key.raw")
+        if (!f.exists()) continue
+        val list = ArrayList<IntArray>()
+        java.io.DataInputStream(f.inputStream().buffered(1 shl 20)).use { d ->
+            val left = f.length()
+            var read = 0L
+            fun int(): Int { read += 4; return Integer.reverseBytes(d.readInt()) }
+            while (read < left) {
+                val n = int()
+                list += IntArray(n * 2) { int() }
+            }
+        }
+        val south = Math.round(a.south * 1e5).toInt(); val west = Math.round(a.west * 1e5).toInt()
+        val side = Math.round((a.north - a.south) * 1e5).toInt()
+        val target = File(output, "p_$key.bin")
+        FileOutputStream(target).use { br.navbros.core.Predios.write(south, west, side, list, it) }
+        out.append(String.format(java.util.Locale.ROOT, "%.5f,%.5f,%.5f,%.5f;%s;%d;%d\n", a.south, a.west, a.north, a.east, target.name, target.length(), list.size))
+        total += list.size
+        println("${target.name}: ${list.size} prédios, ${target.length() / 1000} kB")
+    }
+    File(output, "predios.txt").writeText(out.toString())
+    println("== $total prédios em ${out.lines().count { it.isNotBlank() }} quadrados")
 }
 
 /** Converte um quadrado (OSM XML de um arquivo, ou do stdin com "-") e registra no indice.txt. */
