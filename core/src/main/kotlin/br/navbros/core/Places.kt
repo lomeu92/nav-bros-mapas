@@ -47,6 +47,12 @@ enum class PlaceKind(
     TURISMO('t', "Turismo"),
     LOJA('l', "Loja"),
 
+    /**
+     * Qualquer outro comércio ou serviço (salão, escritório, academia, consultório...).
+     * Não aparece no mapa (seriam muitos); serve para a busca, lido do arquivo na hora.
+     */
+    OUTRO('u', "Comércio ou serviço"),
+
     /** Endereço com número (não aparece no mapa; serve para a busca). */
     ENDERECO('#', "Endereço"),
     ;

@@ -5,8 +5,9 @@ um TSV compactado que o conversor junta aos lugares do mapa (tools overture).
 
 Uso: mapas/overture.py <saida.tsv.gz> [oeste sul leste norte] [confiança mínima]
 
-Colunas: categoria (hierarquia da taxonomia, separada por "/"), confiança, lat, lon,
-nome, telefone, marca. Só lugares com nome ou marca e com confiança >= mínima.
+Colunas: categoria (hierarquia da taxonomia, separada por "/"; vazia se não tiver), confiança,
+lat, lon, nome, telefone, marca. Todos os lugares com nome ou marca e confiança >= mínima;
+os fechados (operating_status) ficam de fora.
 Lê direto do bucket público da Overture na AWS (sem conta), a release mais nova.
 Requer: pip install pyarrow
 """
@@ -62,9 +63,8 @@ def main():
                 if r.get("operating_status") in ("permanently_closed", "temporarily_closed"):
                     closed += 1
                     continue
+                # Sem categoria também entra (vira "Comércio ou serviço" no app).
                 h = ((r.get("taxonomy") or {}).get("hierarchy")) or []
-                if not h:
-                    continue
                 name = clean(((r.get("names") or {}).get("primary")))
                 brand = clean((((r.get("brand") or {}).get("names") or {}).get("primary")))
                 if not name and not brand:

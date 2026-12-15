@@ -12,12 +12,14 @@ import java.util.Locale
  * categoria (hierarquia "a/b/c") · confiança · lat · lon · nome · telefone · marca.
  */
 object LugaresOverture {
-    /** Categoria da Overture → tipo do app; regras na ordem (a primeira que casa vale). */
-    private val rules: List<Pair<String, PlaceKind?>> = listOf(
-        // Natureza e lugares públicos: o OpenStreetMap é melhor.
-        "geographic_entities" to null,
-        "sports_and_recreation/park/national_park" to null,
-        "travel_and_transportation/fueling_station/ev_charging_station" to null,
+    /**
+     * Categoria da Overture → tipo do app; regras na ordem (a primeira que casa vale).
+     * Nada fica de fora: o que não tem tipo próprio vira [PlaceKind.OUTRO].
+     */
+    private val rules: List<Pair<String, PlaceKind>> = listOf(
+        "geographic_entities" to PlaceKind.TURISMO,
+        "sports_and_recreation/park/national_park" to PlaceKind.TURISMO,
+        "travel_and_transportation/fueling_station/ev_charging_station" to PlaceKind.OUTRO,
         "travel_and_transportation/fueling_station" to PlaceKind.COMBUSTIVEL,
         "travel_and_transportation/vehicle_service/automotive_service/automotive_repair/tire_dealer_and_repair" to PlaceKind.BORRACHARIA,
         "travel_and_transportation/vehicle_service/automotive_service/tire_shop" to PlaceKind.BORRACHARIA,
@@ -27,13 +29,7 @@ object LugaresOverture {
         "shopping/specialty_store/pharmacy_and_drug_store" to PlaceKind.FARMACIA,
         "health_care/hospital" to PlaceKind.SAUDE,
         "health_care/emergency_or_urgent_care_facility" to PlaceKind.SAUDE,
-        // Consultórios (dentista, oculista, especialistas) encheriam o mapa: ficam hospitais,
-        // pronto-atendimentos e postos de saúde.
-        "health_care/outpatient_care_facility/behavioral_or_mental_health_clinic" to null,
-        "health_care/outpatient_care_facility/dental_clinic" to null,
-        "health_care/outpatient_care_facility/vision_or_eye_care_clinic" to null,
-        "health_care/outpatient_care_facility/specialized_health_care" to null,
-        "health_care/outpatient_care_facility" to PlaceKind.SAUDE,
+        "health_care" to PlaceKind.SAUDE,
         "shopping/food_and_beverage_store" to PlaceKind.MERCADO,
         "shopping/convenience_store" to PlaceKind.MERCADO,
         "shopping/superstore" to PlaceKind.MERCADO,
@@ -60,19 +56,15 @@ object LugaresOverture {
         "arts_and_entertainment/animal_attraction" to PlaceKind.TURISMO,
         "arts_and_entertainment/amusement_attraction/amusement_park" to PlaceKind.TURISMO,
         "sports_and_recreation/park/water_park" to PlaceKind.TURISMO,
-        // Lojas: só as que socorrem na estrada e na roça (as outras pesariam no celular).
-        "shopping/specialty_store/hardware_home_and_garden_store" to PlaceKind.LOJA,
-        "shopping/specialty_store/animal_and_pet_store" to PlaceKind.LOJA,
-        "shopping/specialty_store/sporting_goods_store/hunting_and_fishing_store" to PlaceKind.LOJA,
-        "shopping/specialty_store/sporting_goods_store/outdoor_store" to PlaceKind.LOJA,
+        "shopping" to PlaceKind.LOJA,
     )
 
-    /** Tipo do app para a categoria da Overture; null = não interessa ao mapa. */
-    fun kindOf(category: String): PlaceKind? {
+    /** Tipo do app para a categoria da Overture (sem categoria ou desconhecida: [PlaceKind.OUTRO]). */
+    fun kindOf(category: String): PlaceKind {
         for ((prefix, kind) in rules) {
             if (category == prefix || category.startsWith("$prefix/")) return kind
         }
-        return null
+        return PlaceKind.OUTRO
     }
 
     /**
@@ -90,15 +82,19 @@ object LugaresOverture {
         PlaceKind.COMBUSTIVEL, PlaceKind.BORRACHARIA, PlaceKind.OFICINA_MOTO, PlaceKind.OFICINA, PlaceKind.FARMACIA,
         PlaceKind.SAUDE, PlaceKind.MERCADO, PlaceKind.PADARIA, PlaceKind.COMIDA, PlaceKind.HOSPEDAGEM, PlaceKind.BANCO,
         PlaceKind.LOJA, PlaceKind.IGREJA, PlaceKind.ESCOLA, PlaceKind.SEGURANCA, PlaceKind.SERVICO, PlaceKind.TURISMO,
-        PlaceKind.CAMPING,
+        PlaceKind.CAMPING, PlaceKind.OUTRO,
     )
+
+    /** Natureza e localidades do OpenStreetMap: a página da Overture com o mesmo nome é repetida. */
+    private val NATUREZA = setOf(PlaceKind.PICO, PlaceKind.CACHOEIRA, PlaceKind.MIRANTE, PlaceKind.AGUA)
+    private val LOCALIDADE = setOf(PlaceKind.CIDADE, PlaceKind.VILA, PlaceKind.BAIRRO, PlaceKind.POVOADO)
 
     /** Um lugar do TSV; null se a linha não serve. */
     fun parse(line: String): Place? {
         if (line.isEmpty() || line[0] == '#') return null
         val f = line.split('\t')
         if (f.size < 5) return null
-        val kind = kindOf(f[0]) ?: return null
+        val kind = kindOf(f[0])
         val lat = f[2].toDoubleOrNull() ?: return null
         val lon = f[3].toDoubleOrNull() ?: return null
         val name = f[4].trim().ifEmpty { f.getOrNull(6)?.trim().orEmpty() }
@@ -156,8 +152,21 @@ object LugaresOverture {
             kept++
             out += o
         }
-        for (v in overture) out += enriched[v] ?: v
-        return Merged(out, overture.size, kept, same, dropped)
+        // A cachoeira, o pico ou a cidade que a Overture repete (página com o mesmo nome) sai:
+        // o do OpenStreetMap tem a posição e a altitude certas.
+        val fixed = Grid(osm.filter { it.kind in NATUREZA || it.kind in LOCALIDADE })
+        var repeated = 0
+        for (v in overture) {
+            if (v.kind == PlaceKind.TURISMO || v.kind == PlaceKind.OUTRO) {
+                val twin = fixed.near(v.lat, v.lon, TWIN_M).any { o ->
+                    Geo.distance(o.lat, o.lon, v.lat, v.lon) <= TWIN_M &&
+                        (if (o.kind in LOCALIDADE) fold(o.name) == fold(v.name) else similar(o.name, v.name))
+                }
+                if (twin) { repeated++; continue }
+            }
+            out += enriched[v] ?: v
+        }
+        return Merged(out, overture.size - repeated, kept, same, dropped)
     }
 
     /** Nomes parecidos: um contém o outro, ou têm uma palavra própria em comum. */
@@ -188,6 +197,8 @@ object LugaresOverture {
     /** Vizinhança bem coberta pela Overture: ao menos 5 lugares dela em 300 m. */
     const val COVERAGE_M = 300.0
     const val COVERAGE_MIN = 5
+    /** Natureza ou localidade repetida pela Overture: até 1 km. */
+    const val TWIN_M = 1000.0
 
     /** Grade de ~330 m para achar os vizinhos rápido. */
     private class Grid(places: List<Place>) {
