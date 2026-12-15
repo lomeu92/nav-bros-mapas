@@ -1,9 +1,12 @@
 package br.navbros.tools
 
+import br.navbros.core.AreaKind
+import br.navbros.core.Areas
 import br.navbros.core.BaseGraph
 import br.navbros.core.Format
 import br.navbros.core.GraphBuilder
 import br.navbros.core.LatLon
+import br.navbros.core.MapShape
 import br.navbros.core.OsmImporter
 import br.navbros.core.OsmXmlReader
 import br.navbros.core.Profile
@@ -31,6 +34,7 @@ fun main(args: Array<String>) {
         "lugares" -> if (args.size == 3) splitPlaces(File(args[1]), args[2].toDouble()) else usage()
         "overture" -> if (args.size == 3) mergeOverture(File(args[1]), File(args[2])) else usage()
         "predios" -> if (args.size == 4) buildings(File(args[1]), File(args[2]), File(args[3])) else usage()
+        "cobertura" -> if (args.size == 4) landCover(File(args[1]), File(args[2]), File(args[3])) else usage()
         "quadrado" -> if (args.size == 6) importTile(args[1], File(args[2]), args[3].toDouble(), args[4].toDouble(), args[5].toDouble()) else usage()
         "pasta" -> if (args.size == 4) importFolder(File(args[1]), File(args[2]), args[3].toDouble()) else usage()
         "medir" -> if (args.size >= 2) benchmark(File(args[1]), args.getOrNull(2)?.toInt() ?: 200) else usage()
@@ -55,6 +59,8 @@ private fun usage() {
                                                  (mapas/overture.py): ela vira a fonte principal do comércio
           predios <brutos> <saida> <indice.txt>  Converte os p_<quadrado>.raw (mapas/predios.py) dos quadrados do
                                                  mapa em p_<quadrado>.bin e grava o predios.txt
+          cobertura <brutos> <saida> <indice.txt>  Converte os c_<quadrado>.raw (mapas/cobertura.py) em áreas
+                                                 c_<quadrado>.bin.gz e grava o cobertura.txt
           quadrado <entrada.osm|-> <saida> <sul> <oeste> <passo>   Converte um quadrado (- = ler do stdin) e acrescenta ao indice.txt
           pasta <entrada> <saida> <passo>        Converte cada quadrado <sul>_<oeste>.osm da pasta e acrescenta ao indice.txt
           medir <mapa.navg> [rotas]             Mede o tempo das rotas e da camada de caminhos gravados
@@ -258,6 +264,45 @@ fun buildings(raw: File, output: File, index: File) {
     }
     File(output, "predios.txt").writeText(out.toString())
     println("== $total prédios em ${out.lines().count { it.isNotBlank() }} quadrados")
+}
+
+/**
+ * Cobertura do solo: os brutos de mapas/cobertura.py (c_<quadrado>.raw) dos quadrados do mapa
+ * viram arquivos de áreas (c_<quadrado>.bin.gz, o formato de [Areas]) e o índice cobertura.txt.
+ */
+fun landCover(raw: File, output: File, index: File) {
+    output.mkdirs()
+    val tiles = index.readLines().filter { it.isNotBlank() }.mapNotNull { line ->
+        val p = line.split(';')
+        val a = br.navbros.core.MapArea.decode(p[0]) ?: return@mapNotNull null
+        p[1].removeSuffix(".navg") to a
+    }
+    val out = StringBuilder()
+    var total = 0L
+    for ((t, pair) in tiles.sortedBy { it.first }.withIndex()) {
+        val (key, a) = pair
+        val f = File(raw, "c_$key.raw")
+        if (!f.exists()) continue
+        val list = ArrayList<MapShape>()
+        java.io.DataInputStream(f.inputStream().buffered(1 shl 20)).use { d ->
+            val left = f.length()
+            var read = 0L
+            fun int(): Int { read += 4; return Integer.reverseBytes(d.readInt()) }
+            while (read < left) {
+                val kind = AreaKind.of(int())
+                val rings = List(int()) { val n = int(); IntArray(n * 2) { int() } }
+                // Id único entre quadrados (o app junta os arquivos e tira repetidos pelo id).
+                if (kind != null) list += MapShape(kind, (t + 1L) * 10_000_000L + list.size, "", rings)
+            }
+        }
+        val target = File(output, "c_$key.bin.gz")
+        FileOutputStream(target).use { Areas.write(list, it) }
+        out.append("${a.encode()};${target.name};${target.length()};${list.size}\n")
+        total += list.size
+        println("${target.name}: ${list.size} áreas, ${target.length() / 1000} kB")
+    }
+    File(output, "cobertura.txt").writeText(out.toString())
+    println("== $total áreas em ${out.lines().count { it.isNotBlank() }} quadrados")
 }
 
 /** Converte um quadrado (OSM XML de um arquivo, ou do stdin com "-") e registra no indice.txt. */

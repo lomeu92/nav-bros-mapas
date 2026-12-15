@@ -11,7 +11,7 @@ import java.util.zip.GZIPInputStream
 import java.util.zip.GZIPOutputStream
 
 /** Tipo de área do mapa. */
-enum class AreaKind(val code: Int, val isLine: Boolean = false) {
+enum class AreaKind(val code: Int, val isLine: Boolean = false, val isCover: Boolean = false) {
     /** Lago, represa, rio largo. */
     AGUA(1),
     /** Parque, reserva, unidade de conservação. */
@@ -35,6 +35,24 @@ enum class AreaKind(val code: Int, val isLine: Boolean = false) {
     MATA(10),
     /** Prédio importante: igreja, prefeitura, escola, hospital, estação, mercado com nome. */
     EDIFICIO(11),
+    // Cobertura do solo (Overture Maps, de imagens de satélite de 10 m): o fundo do mapa
+    // fora das cidades. Sem nome, vem em arquivos à parte (c_*.bin.gz); apps antigos pulam.
+    /** Floresta, mata fechada. */
+    FLORESTA(12, isCover = true),
+    /** Arbustos, cerrado, capoeira. */
+    ARBUSTOS(13, isCover = true),
+    /** Campo, pasto. */
+    CAMPO(14, isCover = true),
+    /** Lavoura, plantação. */
+    LAVOURA(15, isCover = true),
+    /** Solo exposto, areia, rocha, mineração. */
+    SOLO(16, isCover = true),
+    /** Área construída (cidade, vila). */
+    CONSTRUIDO(17, isCover = true),
+    /** Brejo, várzea, banhado. */
+    BREJO(18, isCover = true),
+    /** Mangue. */
+    MANGUE(19, isCover = true),
     ;
 
     companion object {

@@ -93,6 +93,7 @@ fun splitAreas(output: File, step: Double) {
             AreaKind.AGUA -> 8.0; AreaKind.RIO -> 10.0; AreaKind.PARQUE -> 25.0; AreaKind.MUNICIPIO -> 30.0
             AreaKind.PRACA, AreaKind.ESPORTE, AreaKind.INSTITUICAO, AreaKind.CEMITERIO -> 2.0
             AreaKind.URBANO -> 8.0; AreaKind.MATA -> 15.0; AreaKind.EDIFICIO -> 1.0
+            else -> 15.0 // cobertura do solo: não vem do OSM (ver cobertura)
         }
         val rings = ArrayList<IntArray>()
         @Suppress("UNCHECKED_CAST")
