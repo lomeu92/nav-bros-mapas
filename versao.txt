@@ -1,0 +1,9 @@
+0.0.68
+NavBros-0.0.68.apk
+Ordem dos pontos mais inteligente: entende ida e volta e deixa para a volta o que compensa
+Caminhos gravados contam na rota com a velocidade em que você andou, até os gravados no meio da viagem
+Ponto que ficou de fora volta para a rota quando você grava um caminho até ele
+Pronto para sair sem internet: mostra o que falta baixar antes da viagem
+Relatório da viagem em PDF
+Menos toques para o que se usa todo dia: tela inicial, menu, busca e navegação
+Tocar num ponto navegando abre o mesmo painel de sempre
