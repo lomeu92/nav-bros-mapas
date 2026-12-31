@@ -1,0 +1,7 @@
+0.0.73
+NavBros-0.0.73.apk
+Rota curta perto de caminho recém-gravado: o app volta por onde você entrou, sem dar a volta por outra rua
+O caminho que você está abrindo já vale para a rota na hora
+Perto de um caminho gravado, o app compara as entradas e usa a melhor
+O caminho gravado vai até onde o carro parou, sem retas inventadas quando o GPS some
+Sem posição do GPS, o app mostra o motivo e tenta de novo
